@@ -1,0 +1,407 @@
+import Foundation
+import Observation
+import PDFKit
+import PencilKit
+
+@MainActor
+@Observable
+final class LibraryStore {
+    var folders: [NoteFolder] = []
+    var documents: [NoteDocument] = []
+    var errorMessage: String?
+
+    var pencilOnlyMode: Bool {
+        didSet {
+            UserDefaults.standard.set(pencilOnlyMode, forKey: Self.pencilOnlyKey)
+        }
+    }
+
+    private static let pencilOnlyKey = "com.kewelhear.niranotes.pencilOnlyMode"
+
+    private let fileManager: FileManager
+    private let rootDirectoryURL: URL
+    private let documentsStorageURL: URL
+    private let indexFileURL: URL
+
+    private let encoder: JSONEncoder
+    private let decoder: JSONDecoder
+
+    init(fileManager: FileManager = .default) {
+        self.fileManager = fileManager
+        self.pencilOnlyMode = UserDefaults.standard.bool(forKey: Self.pencilOnlyKey)
+
+        let baseDocs = fileManager.urls(for: .documentDirectory, in: .userDomainMask).first
+            ?? fileManager.temporaryDirectory
+        self.rootDirectoryURL = baseDocs.appendingPathComponent("NiraNotes", isDirectory: true)
+        self.documentsStorageURL = rootDirectoryURL.appendingPathComponent("Documents", isDirectory: true)
+        self.indexFileURL = rootDirectoryURL.appendingPathComponent("nira_library_index.json")
+
+        let jsonEncoder = JSONEncoder()
+        jsonEncoder.outputFormatting = [.prettyPrinted, .sortedKeys]
+        jsonEncoder.dateEncodingStrategy = .iso8601
+        self.encoder = jsonEncoder
+
+        let jsonDecoder = JSONDecoder()
+        jsonDecoder.dateDecodingStrategy = .iso8601
+        self.decoder = jsonDecoder
+
+        ensureBaseDirectories()
+        loadIndex()
+    }
+
+    // MARK: - Persistence
+
+    private func ensureBaseDirectories() {
+        do {
+            try fileManager.createDirectory(at: rootDirectoryURL, withIntermediateDirectories: true)
+            try fileManager.createDirectory(at: documentsStorageURL, withIntermediateDirectories: true)
+        } catch {
+            errorMessage = "Depolama dizini oluşturulamadı: \(error.localizedDescription)"
+        }
+    }
+
+    private func loadIndex() {
+        guard fileManager.fileExists(atPath: indexFileURL.path) else {
+            folders = []
+            documents = []
+            saveIndex()
+            return
+        }
+
+        do {
+            let data = try Data(contentsOf: indexFileURL)
+            let index = try decoder.decode(LibraryIndex.self, from: data)
+            folders = index.folders
+            documents = index.documents
+        } catch {
+            errorMessage = "Kütüphane indeksi okunamadı: \(error.localizedDescription)"
+        }
+    }
+
+    private func saveIndex() {
+        let index = LibraryIndex(schemaVersion: 1, folders: folders, documents: documents)
+        do {
+            let data = try encoder.encode(index)
+            try data.write(to: indexFileURL, options: [.atomic])
+        } catch {
+            errorMessage = "Kütüphane indeksi kaydedilemedi: \(error.localizedDescription)"
+        }
+    }
+
+    // MARK: - Directory Helpers
+
+    func directoryURL(for documentID: UUID) -> URL {
+        documentsStorageURL.appendingPathComponent(documentID.uuidString, isDirectory: true)
+    }
+
+    private func notebookPagesDirectoryURL(for documentID: UUID) -> URL {
+        directoryURL(for: documentID).appendingPathComponent("pages", isDirectory: true)
+    }
+
+    private func pdfAnnotationsDirectoryURL(for documentID: UUID) -> URL {
+        directoryURL(for: documentID).appendingPathComponent("annotations", isDirectory: true)
+    }
+
+    func notebookDrawingURL(documentID: UUID, pageID: UUID) -> URL {
+        notebookPagesDirectoryURL(for: documentID)
+            .appendingPathComponent("page_\(pageID.uuidString).drawing")
+    }
+
+    func pdfAnnotationURL(documentID: UUID, pageIndex: Int) -> URL {
+        pdfAnnotationsDirectoryURL(for: documentID)
+            .appendingPathComponent("page_\(pageIndex).drawing")
+    }
+
+    func pdfURL(for document: NoteDocument) -> URL? {
+        guard document.kind == .pdf else { return nil }
+        let fileName = document.pdfFileName ?? "source.pdf"
+        return directoryURL(for: document.id).appendingPathComponent(fileName)
+    }
+
+    // MARK: - Queries
+
+    func document(for id: UUID) -> NoteDocument? {
+        documents.first(where: { $0.id == id })
+    }
+
+    func folder(for id: UUID?) -> NoteFolder? {
+        guard let id else { return nil }
+        return folders.first(where: { $0.id == id })
+    }
+
+    func documentCount(in folderID: UUID) -> Int {
+        documents.filter { $0.folderID == folderID }.count
+    }
+
+    var favoritesCount: Int {
+        documents.filter(\.isFavorite).count
+    }
+
+    // MARK: - Folder CRUD
+
+    @discardableResult
+    func createFolder(name: String, color: FolderColor) -> NoteFolder {
+        let trimmed = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        let folder = NoteFolder(
+            name: trimmed.isEmpty ? "Yeni Klasör" : trimmed,
+            color: color
+        )
+        folders.append(folder)
+        saveIndex()
+        return folder
+    }
+
+    func renameFolder(_ folderID: UUID, to newName: String) {
+        let trimmed = newName.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty, let index = folders.firstIndex(where: { $0.id == folderID }) else {
+            return
+        }
+        folders[index].name = trimmed
+        saveIndex()
+    }
+
+    func updateFolderColor(_ folderID: UUID, to color: FolderColor) {
+        guard let index = folders.firstIndex(where: { $0.id == folderID }) else { return }
+        folders[index].color = color
+        saveIndex()
+    }
+
+    func deleteFolder(_ folderID: UUID) {
+        folders.removeAll { $0.id == folderID }
+        for index in documents.indices where documents[index].folderID == folderID {
+            documents[index].folderID = nil
+        }
+        saveIndex()
+    }
+
+    // MARK: - Document CRUD
+
+    @discardableResult
+    func createNotebook(
+        title: String,
+        folderID: UUID?,
+        paperColor: PaperColor,
+        paperTemplate: PaperTemplate,
+        orientation: PageOrientation
+    ) -> NoteDocument {
+        let trimmed = title.trimmingCharacters(in: .whitespacesAndNewlines)
+        let finalTitle = trimmed.isEmpty ? "Adsız Defter" : trimmed
+
+        let doc = NoteDocument(
+            title: finalTitle,
+            kind: .notebook,
+            folderID: folderID,
+            paperColor: paperColor,
+            paperTemplate: paperTemplate,
+            pageOrientation: orientation,
+            pages: [NotebookPage()]
+        )
+
+        do {
+            try fileManager.createDirectory(
+                at: notebookPagesDirectoryURL(for: doc.id),
+                withIntermediateDirectories: true
+            )
+        } catch {
+            errorMessage = "Defter dizini oluşturulamadı: \(error.localizedDescription)"
+        }
+
+        documents.insert(doc, at: 0)
+        saveIndex()
+        return doc
+    }
+
+    @discardableResult
+    func importPDF(from sourceURL: URL, into folderID: UUID? = nil) throws -> NoteDocument {
+        let needsAccess = sourceURL.startAccessingSecurityScopedResource()
+        defer {
+            if needsAccess {
+                sourceURL.stopAccessingSecurityScopedResource()
+            }
+        }
+
+        let docID = UUID()
+        let docDir = directoryURL(for: docID)
+        let annotationsDir = pdfAnnotationsDirectoryURL(for: docID)
+        let destinationURL = docDir.appendingPathComponent("source.pdf")
+
+        try fileManager.createDirectory(at: docDir, withIntermediateDirectories: true)
+        try fileManager.createDirectory(at: annotationsDir, withIntermediateDirectories: true)
+
+        if fileManager.fileExists(atPath: destinationURL.path) {
+            try fileManager.removeItem(at: destinationURL)
+        }
+        try fileManager.copyItem(at: sourceURL, to: destinationURL)
+
+        guard let pdfDoc = PDFDocument(url: destinationURL) else {
+            try? fileManager.removeItem(at: docDir)
+            throw NSError(
+                domain: "com.kewelhear.niranotes",
+                code: 1001,
+                userInfo: [NSLocalizedDescriptionKey: "Seçilen dosya geçerli bir PDF belgesi değil."]
+            )
+        }
+
+        let rawTitle = sourceURL.deletingPathExtension().lastPathComponent
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        let title = rawTitle.isEmpty ? "PDF Belgesi" : rawTitle
+
+        let document = NoteDocument(
+            id: docID,
+            title: title,
+            kind: .pdf,
+            folderID: folderID,
+            pages: [],
+            pdfFileName: "source.pdf",
+            pdfPageCount: max(pdfDoc.pageCount, 1),
+            lastViewedPageIndex: 0
+        )
+
+        documents.insert(document, at: 0)
+        saveIndex()
+        return document
+    }
+
+    func deleteDocument(_ documentID: UUID) {
+        let docDir = directoryURL(for: documentID)
+        if fileManager.fileExists(atPath: docDir.path) {
+            try? fileManager.removeItem(at: docDir)
+        }
+        ThumbnailGenerator.shared.invalidate(documentID: documentID)
+        documents.removeAll { $0.id == documentID }
+        saveIndex()
+    }
+
+    func toggleFavorite(_ documentID: UUID) {
+        guard let index = documents.firstIndex(where: { $0.id == documentID }) else { return }
+        documents[index].isFavorite.toggle()
+        saveIndex()
+    }
+
+    func renameDocument(_ documentID: UUID, to newTitle: String) {
+        let trimmed = newTitle.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty, let index = documents.firstIndex(where: { $0.id == documentID }) else {
+            return
+        }
+        documents[index].title = trimmed
+        documents[index].updatedAt = Date()
+        saveIndex()
+    }
+
+    func moveDocument(_ documentID: UUID, toFolder folderID: UUID?) {
+        guard let index = documents.firstIndex(where: { $0.id == documentID }) else { return }
+        documents[index].folderID = folderID
+        saveIndex()
+    }
+
+    func touchDocument(_ documentID: UUID) {
+        guard let index = documents.firstIndex(where: { $0.id == documentID }) else { return }
+        documents[index].updatedAt = Date()
+        saveIndex()
+    }
+
+    func updateLastViewedPage(documentID: UUID, pageIndex: Int) {
+        guard let index = documents.firstIndex(where: { $0.id == documentID }) else { return }
+        let clamped = max(0, min(pageIndex, max(documents[index].pageCount - 1, 0)))
+        if documents[index].lastViewedPageIndex != clamped {
+            documents[index].lastViewedPageIndex = clamped
+            saveIndex()
+        }
+    }
+
+    // MARK: - Notebook Pages
+
+    @discardableResult
+    func addPage(to documentID: UUID, after index: Int? = nil) -> NotebookPage? {
+        guard let docIndex = documents.firstIndex(where: { $0.id == documentID }),
+              documents[docIndex].kind == .notebook else {
+            return nil
+        }
+
+        let newPage = NotebookPage()
+        if let insertAfter = index, insertAfter >= 0, insertAfter < documents[docIndex].pages.count {
+            documents[docIndex].pages.insert(newPage, at: insertAfter + 1)
+        } else {
+            documents[docIndex].pages.append(newPage)
+        }
+        documents[docIndex].updatedAt = Date()
+        saveIndex()
+        return newPage
+    }
+
+    func deletePage(pageID: UUID, from documentID: UUID) {
+        guard let docIndex = documents.firstIndex(where: { $0.id == documentID }),
+              documents[docIndex].kind == .notebook,
+              documents[docIndex].pages.count > 1 else {
+            return
+        }
+
+        documents[docIndex].pages.removeAll { $0.id == pageID }
+        let drawingURL = notebookDrawingURL(documentID: documentID, pageID: pageID)
+        if fileManager.fileExists(atPath: drawingURL.path) {
+            try? fileManager.removeItem(at: drawingURL)
+        }
+        documents[docIndex].updatedAt = Date()
+        saveIndex()
+    }
+
+    // MARK: - PencilKit Drawing Persistence
+
+    func loadNotebookDrawing(documentID: UUID, pageID: UUID) -> PKDrawing {
+        let url = notebookDrawingURL(documentID: documentID, pageID: pageID)
+        guard fileManager.fileExists(atPath: url.path),
+              let data = try? Data(contentsOf: url),
+              let drawing = try? PKDrawing(data: data) else {
+            return PKDrawing()
+        }
+        return drawing
+    }
+
+    func saveNotebookDrawing(_ drawing: PKDrawing, documentID: UUID, pageID: UUID) {
+        let dir = notebookPagesDirectoryURL(for: documentID)
+        let url = notebookDrawingURL(documentID: documentID, pageID: pageID)
+        do {
+            try fileManager.createDirectory(at: dir, withIntermediateDirectories: true)
+            let data = drawing.dataRepresentation()
+            try data.write(to: url, options: [.atomic])
+            if let docIndex = documents.firstIndex(where: { $0.id == documentID }) {
+                documents[docIndex].updatedAt = Date()
+                saveIndex()
+            }
+        } catch {
+            errorMessage = "Sayfa çizimi kaydedilemedi: \(error.localizedDescription)"
+        }
+    }
+
+    func loadPDFAnnotation(documentID: UUID, pageIndex: Int) -> PKDrawing {
+        let url = pdfAnnotationURL(documentID: documentID, pageIndex: pageIndex)
+        guard fileManager.fileExists(atPath: url.path),
+              let data = try? Data(contentsOf: url),
+              let drawing = try? PKDrawing(data: data) else {
+            return PKDrawing()
+        }
+        return drawing
+    }
+
+    func savePDFAnnotation(_ drawing: PKDrawing, documentID: UUID, pageIndex: Int) {
+        let dir = pdfAnnotationsDirectoryURL(for: documentID)
+        let url = pdfAnnotationURL(documentID: documentID, pageIndex: pageIndex)
+        do {
+            try fileManager.createDirectory(at: dir, withIntermediateDirectories: true)
+            if drawing.strokes.isEmpty {
+                if fileManager.fileExists(atPath: url.path) {
+                    try fileManager.removeItem(at: url)
+                }
+            } else {
+                let data = drawing.dataRepresentation()
+                try data.write(to: url, options: [.atomic])
+            }
+            if let docIndex = documents.firstIndex(where: { $0.id == documentID }) {
+                documents[docIndex].updatedAt = Date()
+                saveIndex()
+            }
+        } catch {
+            errorMessage = "PDF notu kaydedilemedi: \(error.localizedDescription)"
+        }
+    }
+}
