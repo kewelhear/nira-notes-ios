@@ -33,6 +33,7 @@ struct PDFEditorView: View {
     @State private var isExtractingInPlace: Bool = false
     @State private var inPlaceTranslationPageIndex: Int?
     @State private var inPlaceTranslationData: PositionedPageText?
+    @State private var showInPlaceTranslation: Bool = true
     @State private var inPlaceNoticeMessage: String?
 
     @State private var isExportingPDF: Bool = false
@@ -63,7 +64,7 @@ struct PDFEditorView: View {
                             }
                         }
 
-                        ZStack {
+                        ZStack(alignment: .top) {
                             PDFAnnotationCanvasView(
                                 documentID: doc.id,
                                 pdfURL: pdfURL,
@@ -76,19 +77,26 @@ struct PDFEditorView: View {
                             )
                             .ignoresSafeArea(.container, edges: .bottom)
 
-                            // Direct In-Place Translation Overlay on top of the active PDF page
-                            if inPlaceTranslationPageIndex == controller.currentPageIndex,
+                            // Floating control bar for native in-place translation layer inside the target PDF page
+                            if let targetPageIndex = inPlaceTranslationPageIndex,
                                let translationData = inPlaceTranslationData {
-                                InPlaceTranslationOverlayView(
+                                InPlaceTranslationControlBar(
                                     positionedPage: translationData,
-                                    pageBackgroundColor: Color.white,
-                                    pageTextColor: Color.black,
-                                    sourceLabel: "\(doc.title) • Sayfa \(controller.currentPageIndex + 1)",
                                     aiSettings: aiSettings,
+                                    showTranslated: $showInPlaceTranslation,
+                                    onBlocksTranslated: { blocks in
+                                        controller.setInPlaceTranslation(
+                                            pageIndex: targetPageIndex,
+                                            blocks: blocks,
+                                            visible: showInPlaceTranslation
+                                        )
+                                    },
                                     onDismiss: {
                                         clearInPlaceTranslation()
                                     }
                                 )
+                                .id(targetPageIndex)
+                                .zIndex(20)
                             }
 
                             if isRegionTranslateActive {
@@ -189,8 +197,10 @@ struct PDFEditorView: View {
                     publishPaneContext(for: doc)
                 }
                 .onChange(of: controller.currentPageIndex) { _, _ in
-                    clearInPlaceTranslation()
                     publishPaneContext(for: doc)
+                }
+                .onChange(of: showInPlaceTranslation) { _, newValue in
+                    controller.setInPlaceTranslationVisible(newValue)
                 }
                 .onChange(of: controller.pageCount) { _, _ in
                     publishPaneContext(for: doc)
@@ -209,6 +219,7 @@ struct PDFEditorView: View {
         .onDisappear {
             controller.saveAll()
             store.flushPendingDrawingWrites()
+            store.updateLastViewedPage(documentID: documentID, pageIndex: controller.currentPageIndex)
             store.touchDocument(documentID)
         }
     }
@@ -220,6 +231,7 @@ struct PDFEditorView: View {
         HStack(spacing: 8) {
             Button {
                 controller.saveAll()
+                store.updateLastViewedPage(documentID: doc.id, pageIndex: controller.currentPageIndex)
                 onClose()
             } label: {
                 HStack(spacing: 5) {
@@ -645,6 +657,7 @@ struct PDFEditorView: View {
 
             if let positioned, !positioned.blocks.isEmpty {
                 withAnimation(.easeInOut(duration: 0.18)) {
+                    showInPlaceTranslation = true
                     inPlaceTranslationData = positioned
                     inPlaceTranslationPageIndex = pageIdx
                 }
@@ -655,9 +668,11 @@ struct PDFEditorView: View {
     }
 
     private func clearInPlaceTranslation() {
+        controller.clearInPlaceTranslation()
         withAnimation(.easeInOut(duration: 0.16)) {
             inPlaceTranslationPageIndex = nil
             inPlaceTranslationData = nil
+            showInPlaceTranslation = true
         }
     }
 

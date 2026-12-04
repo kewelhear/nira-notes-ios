@@ -731,7 +731,8 @@ final class PageImageLayerController: NSObject, UIGestureRecognizerDelegate {
         self.canvasView = canvasView
         self.backgroundView = backgroundView
 
-        canvasView.insertSubview(canvasLayerView, aboveSubview: backgroundView)
+        let layerParent = backgroundView.superview ?? hostView
+        layerParent.insertSubview(canvasLayerView, aboveSubview: backgroundView)
 
         selectionHUDView.translatesAutoresizingMaskIntoConstraints = false
         hostView.addSubview(selectionHUDView)
@@ -835,16 +836,13 @@ final class PageImageLayerController: NSObject, UIGestureRecognizerDelegate {
     }
 
     func ensureLayerOrder() {
-        guard let canvasView, let backgroundView else { return }
-        if canvasLayerView.superview !== canvasView {
-            canvasView.insertSubview(canvasLayerView, aboveSubview: backgroundView)
-        } else {
-            // Keep canvasLayerView right above backgroundView (index 1) and below PencilKit ink views
-            if let bgIdx = canvasView.subviews.firstIndex(of: backgroundView),
-               let layerIdx = canvasView.subviews.firstIndex(of: canvasLayerView),
-               layerIdx != bgIdx + 1 {
-                canvasView.insertSubview(canvasLayerView, aboveSubview: backgroundView)
-            }
+        guard let backgroundView, let parent = backgroundView.superview else { return }
+        if canvasLayerView.superview !== parent {
+            parent.insertSubview(canvasLayerView, aboveSubview: backgroundView)
+        } else if let bgIdx = parent.subviews.firstIndex(of: backgroundView),
+                  let layerIdx = parent.subviews.firstIndex(of: canvasLayerView),
+                  layerIdx != bgIdx + 1 {
+            parent.insertSubview(canvasLayerView, aboveSubview: backgroundView)
         }
     }
 

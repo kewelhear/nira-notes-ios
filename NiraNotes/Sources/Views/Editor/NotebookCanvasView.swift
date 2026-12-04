@@ -3,107 +3,106 @@ import PencilKit
 import SwiftUI
 import UIKit
 
-private final class WeakNotebookPageBox {
-    weak var container: NiraNotebookPageView?
-    init(_ container: NiraNotebookPageView) {
-        self.container = container
-    }
-}
-
 @MainActor
 @Observable
 final class NotebookCanvasController {
+    var currentPageIndex: Int = 0
     var canUndo: Bool = false
     var canRedo: Bool = false
 
-    @ObservationIgnored private var pageContainers: [UUID: WeakNotebookPageBox] = [:]
-    @ObservationIgnored var activePageID: UUID? {
-        didSet {
-            if oldValue != activePageID {
-                refreshUndoState()
+    @ObservationIgnored fileprivate weak var containerView: NiraNotebookScrollContainerView?
+
+    func scrollToPage(_ index: Int, animated: Bool = true) {
+        containerView?.scrollToPage(index, animated: animated)
+    }
+
+    func scrollToPage(id: UUID, animated: Bool = true) {
+        containerView?.scrollToPage(id: id, animated: animated)
+    }
+
+    func nextPage() {
+        scrollToPage(currentPageIndex + 1, animated: true)
+    }
+
+    func previousPage() {
+        scrollToPage(max(currentPageIndex - 1, 0), animated: true)
+    }
+
+    func resetZoom() {
+        containerView?.fitWidthToViewport(animated: true)
+    }
+
+    func undo() {
+        containerView?.undoActivePage()
+    }
+
+    func redo() {
+        containerView?.redoActivePage()
+    }
+
+    func clearPage() {
+        containerView?.clearActivePage()
+    }
+
+    func requestFocus() {
+        containerView?.requestFocusOnActivePage()
+    }
+
+    func saveNow() {
+        containerView?.persistAllMountedDrawingsNow()
+    }
+
+    func insertImages(_ images: [UIImage]) {
+        containerView?.insertImagesOnActivePage(images)
+    }
+
+    func captureViewportSnapshot() -> UIImage? {
+        guard let containerView else { return nil }
+        return PageSnapshotRenderer.captureView(containerView)
+    }
+
+    func setInPlaceTranslation(
+        pageID: UUID,
+        blocks: [TranslatedTextBlock],
+        backgroundColor: UIColor,
+        textColor: UIColor,
+        visible: Bool
+    ) {
+        containerView?.setInPlaceTranslation(
+            pageID: pageID,
+            blocks: blocks,
+            backgroundColor: backgroundColor,
+            textColor: textColor,
+            visible: visible
+        )
+    }
+
+    func setInPlaceTranslationVisible(_ visible: Bool) {
+        containerView?.setInPlaceTranslationVisible(visible)
+    }
+
+    func clearInPlaceTranslation() {
+        containerView?.clearInPlaceTranslation()
+    }
+
+    func syncCurrentPageIndexAsync(_ index: Int) {
+        let clamped = max(index, 0)
+        guard currentPageIndex != clamped else { return }
+        DispatchQueue.main.async { [weak self] in
+            guard let self else { return }
+            if self.currentPageIndex != clamped {
+                self.currentPageIndex = clamped
             }
         }
     }
 
-    private var activeContainer: NiraNotebookPageView? {
-        cleanupDeadContainers()
-        if let activePageID, let box = pageContainers[activePageID]?.container {
-            return box
-        }
-        return pageContainers.values.compactMap(\.container).first
-    }
-
-    fileprivate func register(_ container: NiraNotebookPageView, for pageID: UUID) {
-        if pageContainers[pageID]?.container === container {
-            return
-        }
-        cleanupDeadContainers()
-        pageContainers[pageID] = WeakNotebookPageBox(container)
-        if activePageID == nil {
-            activePageID = pageID
-        }
-        if activePageID == pageID {
-            refreshUndoState()
-        }
-    }
-
-    fileprivate func unregister(pageID: UUID, container: NiraNotebookPageView) {
-        if pageContainers[pageID]?.container === container {
-            pageContainers.removeValue(forKey: pageID)
-        }
-    }
-
-    func undo() {
-        guard let target = activeContainer else { return }
-        target.requestFocus()
-        target.canvasView.undoManager?.undo()
-        target.markDirtyAndPersistNow()
-        refreshUndoState()
-    }
-
-    func redo() {
-        guard let target = activeContainer else { return }
-        target.requestFocus()
-        target.canvasView.undoManager?.redo()
-        target.markDirtyAndPersistNow()
-        refreshUndoState()
-    }
-
-    func clearPage() {
-        guard let target = activeContainer else { return }
-        guard !target.canvasView.drawing.strokes.isEmpty else { return }
-        target.canvasView.drawing = PKDrawing()
-        target.markDirtyAndPersistNow()
-        refreshUndoState()
-    }
-
-    func requestFocus() {
-        activeContainer?.requestFocus()
-    }
-
-    func saveNow() {
-        cleanupDeadContainers()
-        for box in pageContainers.values {
-            box.container?.persistCurrentDrawingNow()
-        }
-    }
-
-    func insertImages(_ images: [UIImage]) {
-        activeContainer?.insertImages(images)
-    }
-
-    func captureViewportSnapshot() -> UIImage? {
-        guard let target = activeContainer else { return nil }
-        return PageSnapshotRenderer.captureView(target)
-    }
-
     func refreshUndoState() {
-        let target = activeContainer
-        let undoManager = target?.canvasView.undoManager
+        let activeSlot = containerView?.activeSlotView
+        let undoManager = activeSlot?.canvasView.undoManager
         let newCanUndo = undoManager?.canUndo ?? false
         let newCanRedo = undoManager?.canRedo ?? false
-        let manager = target?.toolPickerManager
-        let slot = target?.paneSlot
+        let manager = containerView?.toolPickerManager
+        let slot = containerView?.paneSlot
 
         if canUndo != newCanUndo || canRedo != newCanRedo {
             DispatchQueue.main.async { [weak self] in
@@ -121,19 +120,15 @@ final class NotebookCanvasController {
             manager.updateUndoState(for: slot, canUndo: newCanUndo, canRedo: newCanRedo)
         }
     }
-
-    private func cleanupDeadContainers() {
-        pageContainers = pageContainers.filter { $0.value.container != nil }
-    }
 }
 
-/// Single page canvas embedded inside the continuous vertical scroll notebook feed.
-/// Disables internal `PKCanvasView` scrolling so the outer vertical `ScrollView` scrolls smoothly at 120 FPS,
-/// while leveraging `PKCanvasView`'s native vector `zoomScale` (`bounds.width / pageSize.width`) for crisp Retina ink
-/// in canonical `pageSize` coordinates (100% compatible with PDF export and previously saved drawings).
-final class NiraNotebookPageView: UIView, PKCanvasViewDelegate {
-    let canvasView = PKCanvasView()
+/// Interactive single notebook page mounted inside `NiraNotebookScrollContainerView`'s `pagesContentView`.
+/// All scrolling and 2-finger pinch-zoom are disabled on the inner `PKCanvasView` so the single outer
+/// native `UIScrollView` handles scrolling & zoom with zero gesture conflicts and zero jump-backs.
+final class NotebookPageSlotView: UIView, PKCanvasViewDelegate {
     let paperView = PaperTemplateUIView()
+    let translationOverlayView = PageTranslationOverlayUIView()
+    let canvasView = PKCanvasView()
     let imageLayerController = PageImageLayerController()
     let shapeSnapCoordinator = DrawHoldShapeCoordinator()
     let laserOverlayController = LaserPointerOverlayController()
@@ -146,13 +141,15 @@ final class NiraNotebookPageView: UIView, PKCanvasViewDelegate {
     weak var store: LibraryStore?
     var documentID: UUID?
     var paneSlot: EditorPaneSlot = .primary
+    private(set) var pageIndex: Int = 0
+    private(set) var pageID: UUID?
 
     var pageSize: CGSize = PageOrientation.portrait.pageSize {
         didSet {
             if abs(oldValue.width - pageSize.width) > 0.5 || abs(oldValue.height - pageSize.height) > 0.5 {
                 paperView.pageSize = pageSize
                 imageLayerController.updatePageCanvasSize(pageSize)
-                syncScaleToBounds(force: true)
+                syncChildFrames()
             }
         }
     }
@@ -175,14 +172,11 @@ final class NiraNotebookPageView: UIView, PKCanvasViewDelegate {
 
     var onDrawingChanged: ((UUID, PKDrawing) -> Void)?
     var onUndoStateChanged: (() -> Void)?
-    var onPageBecameActive: ((UUID) -> Void)?
+    var onPageBecameActive: ((Int, UUID) -> Void)?
 
-    private(set) var currentPageID: UUID?
     private var isLoadingDrawing = false
     private var isUpdatingFromCanvas = false
     private var hasUnsavedChanges = false
-    private var lastBoundsSize: CGSize = .zero
-    private var lastAppliedScale: CGFloat = -1
     private var pendingSaveWorkItem: DispatchWorkItem?
     private var loadPageTask: Task<Void, Never>?
     private var pageLoadGeneration: Int = 0
@@ -202,24 +196,33 @@ final class NiraNotebookPageView: UIView, PKCanvasViewDelegate {
         backgroundColor = .clear
         clipsToBounds = false
 
-        canvasView.translatesAutoresizingMaskIntoConstraints = false
+        paperView.pageSize = pageSize
+        paperView.paperColor = paperColor
+        paperView.paperTemplate = paperTemplate
+        addSubview(paperView)
+
         canvasView.backgroundColor = .clear
         canvasView.isOpaque = false
         // Always force .light so black and dark inks render in true colors regardless of iPadOS Dark Mode
         canvasView.overrideUserInterfaceStyle = .light
-        // Outer SwiftUI ScrollView owns continuous vertical scrolling to prevent nested scroll conflicts
+        // Outer single UIScrollView owns all scrolling and pinch-zoom exclusively
         canvasView.isScrollEnabled = false
-        canvasView.showsVerticalScrollIndicator = false
-        canvasView.showsHorizontalScrollIndicator = false
         canvasView.bounces = false
         canvasView.bouncesZoom = false
+        canvasView.showsVerticalScrollIndicator = false
+        canvasView.showsHorizontalScrollIndicator = false
+        canvasView.minimumZoomScale = 1.0
+        canvasView.maximumZoomScale = 1.0
+        canvasView.zoomScale = 1.0
+        canvasView.pinchGestureRecognizer?.isEnabled = false
+        canvasView.panGestureRecognizer.isEnabled = false
         canvasView.delegate = self
 
         let focusRecognizer = PassiveFocusGestureRecognizer { [weak self] in
             guard let self else { return }
             self.requestFocus()
-            if let pageID = self.currentPageID {
-                self.onPageBecameActive?(pageID)
+            if let pageID = self.pageID {
+                self.onPageBecameActive?(self.pageIndex, pageID)
             }
         }
         canvasView.addGestureRecognizer(focusRecognizer)
@@ -233,84 +236,69 @@ final class NiraNotebookPageView: UIView, PKCanvasViewDelegate {
         canvasView.addInteraction(pencilInteraction)
 
         addSubview(canvasView)
-        NSLayoutConstraint.activate([
-            canvasView.topAnchor.constraint(equalTo: topAnchor),
-            canvasView.leadingAnchor.constraint(equalTo: leadingAnchor),
-            canvasView.trailingAnchor.constraint(equalTo: trailingAnchor),
-            canvasView.bottomAnchor.constraint(equalTo: bottomAnchor)
-        ])
 
-        paperView.pageSize = pageSize
-        paperView.paperColor = paperColor
-        paperView.paperTemplate = paperTemplate
-        canvasView.insertSubview(paperView, at: 0)
-
+        // Z-order inside slot (bottom -> top):
+        // paperView -> imageLayerController.canvasLayerView -> translationOverlayView -> canvasView -> selectionHUDView
         imageLayerController.attach(to: self, canvasView: canvasView, above: paperView)
+        insertSubview(translationOverlayView, belowSubview: canvasView)
+
         shapeSnapCoordinator.attach(to: canvasView, toolPickerManager: toolPickerManager)
         laserOverlayController.attach(to: canvasView)
-    }
 
-    override func didMoveToWindow() {
-        super.didMoveToWindow()
-        guard window != nil else { return }
-        DispatchQueue.main.async { [weak self] in
-            guard let self, let manager = self.toolPickerManager else { return }
-            manager.registerCanvas(self.canvasView)
-        }
+        syncChildFrames()
     }
 
     override func layoutSubviews() {
         super.layoutSubviews()
-        guard bounds.width > 10, bounds.height > 10 else { return }
-
-        if abs(lastBoundsSize.width - bounds.width) > 0.5 || abs(lastBoundsSize.height - bounds.height) > 0.5 {
-            lastBoundsSize = bounds.size
-            syncScaleToBounds(force: false)
-        }
+        syncChildFrames()
     }
 
-    func syncScaleToBounds(force: Bool) {
-        guard bounds.width > 10, bounds.height > 10,
-              pageSize.width > 0, pageSize.height > 0 else { return }
-
-        let targetScale = bounds.width / pageSize.width
-        guard force || abs(lastAppliedScale - targetScale) > 0.001 else { return }
-        lastAppliedScale = targetScale
-
-        if abs(canvasView.minimumZoomScale - targetScale) > 0.0005 {
-            canvasView.minimumZoomScale = targetScale
+    private func syncChildFrames() {
+        let rect = CGRect(origin: .zero, size: bounds.size.width > 1 ? bounds.size : pageSize)
+        if paperView.frame != rect {
+            paperView.frame = rect
         }
-        if abs(canvasView.maximumZoomScale - targetScale) > 0.0005 {
-            canvasView.maximumZoomScale = targetScale
+        if imageLayerController.canvasLayerView.frame != rect {
+            imageLayerController.canvasLayerView.frame = rect
         }
-        if abs(canvasView.zoomScale - targetScale) > 0.0005 {
-            canvasView.setZoomScale(targetScale, animated: false)
+        if translationOverlayView.frame != rect {
+            translationOverlayView.frame = rect
         }
-
-        let scaledSize = CGSize(width: pageSize.width * targetScale, height: pageSize.height * targetScale)
-        if abs(canvasView.contentSize.width - scaledSize.width) > 0.5
-            || abs(canvasView.contentSize.height - scaledSize.height) > 0.5 {
-            canvasView.contentSize = scaledSize
+        if canvasView.frame != rect {
+            canvasView.frame = rect
         }
-        if canvasView.contentOffset != .zero {
-            canvasView.setContentOffset(.zero, animated: false)
+        if abs(canvasView.contentSize.width - rect.width) > 0.5
+            || abs(canvasView.contentSize.height - rect.height) > 0.5 {
+            canvasView.contentSize = rect.size
         }
-
-        let paperFrame = CGRect(origin: .zero, size: scaledSize)
-        if abs(paperView.frame.width - paperFrame.width) > 0.5
-            || abs(paperView.frame.height - paperFrame.height) > 0.5 {
-            paperView.frame = paperFrame
-            paperView.setNeedsDisplay()
+        imageLayerController.ensureLayerOrder()
+        if let canvasIdx = subviews.firstIndex(of: canvasView),
+           let transIdx = subviews.firstIndex(of: translationOverlayView),
+           transIdx > canvasIdx {
+            insertSubview(translationOverlayView, belowSubview: canvasView)
         }
-
         imageLayerController.syncLayout()
     }
 
-    func cancelPendingWork() {
-        loadPageTask?.cancel()
-        loadPageTask = nil
-        imageLayerController.cancelPendingWork()
-        shapeSnapCoordinator.clearPendingSnap()
+    func applyZoomCrispness(scale: CGFloat) {
+        let screenScale = window?.screen.scale ?? UIScreen.main.scale
+        let targetScale = min(max(scale * screenScale, screenScale), 4.0)
+        if abs(paperView.contentScaleFactor - targetScale) > 0.05 {
+            paperView.contentScaleFactor = targetScale
+            paperView.setNeedsDisplay()
+        }
+        let canvasScale = min(max(scale * screenScale, screenScale * 1.5), 4.0)
+        if abs(canvasView.contentScaleFactor - canvasScale) > 0.05 {
+            canvasView.contentScaleFactor = canvasScale
+        }
+        translationOverlayView.applyZoomScale(scale)
+    }
+
+    func setPencilOnly(_ pencilOnly: Bool) {
+        let targetPolicy: PKCanvasViewDrawingPolicy = pencilOnly ? .pencilOnly : .anyInput
+        if canvasView.drawingPolicy != targetPolicy {
+            canvasView.drawingPolicy = targetPolicy
+        }
     }
 
     func requestFocus() {
@@ -321,14 +309,15 @@ final class NiraNotebookPageView: UIView, PKCanvasViewDelegate {
         imageLayerController.insertImages(images)
     }
 
-    func loadPage(pageID: UUID, drawingURL: URL) {
-        if currentPageID == pageID { return }
+    func loadPage(pageIndex: Int, pageID: UUID, drawingURL: URL) {
+        self.pageIndex = pageIndex
+        if self.pageID == pageID { return }
 
         persistCurrentDrawingNow()
         loadPageTask?.cancel()
         shapeSnapCoordinator.clearPendingSnap()
 
-        currentPageID = pageID
+        self.pageID = pageID
         hasUnsavedChanges = false
         pageLoadGeneration += 1
         let expectedGeneration = pageLoadGeneration
@@ -338,8 +327,7 @@ final class NiraNotebookPageView: UIView, PKCanvasViewDelegate {
         canvasView.undoManager?.removeAllActions()
         isLoadingDrawing = false
 
-        ensurePaperAtBack()
-        syncScaleToBounds(force: true)
+        syncChildFrames()
         onUndoStateChanged?()
 
         if let documentID, let store {
@@ -360,7 +348,7 @@ final class NiraNotebookPageView: UIView, PKCanvasViewDelegate {
             guard let self,
                   !Task.isCancelled,
                   self.pageLoadGeneration == expectedGeneration,
-                  self.currentPageID == pageID else {
+                  self.pageID == pageID else {
                 return
             }
 
@@ -374,11 +362,13 @@ final class NiraNotebookPageView: UIView, PKCanvasViewDelegate {
         }
     }
 
-    func setPencilOnly(_ pencilOnly: Bool) {
-        let targetPolicy: PKCanvasViewDrawingPolicy = pencilOnly ? .pencilOnly : .anyInput
-        if canvasView.drawingPolicy != targetPolicy {
-            canvasView.drawingPolicy = targetPolicy
-        }
+    func cancelPendingWork() {
+        loadPageTask?.cancel()
+        loadPageTask = nil
+        pendingSaveWorkItem?.cancel()
+        pendingSaveWorkItem = nil
+        imageLayerController.cancelPendingWork()
+        shapeSnapCoordinator.clearPendingSnap()
     }
 
     func scheduleDebouncedSave() {
@@ -398,18 +388,11 @@ final class NiraNotebookPageView: UIView, PKCanvasViewDelegate {
     func persistCurrentDrawingNow() {
         pendingSaveWorkItem?.cancel()
         pendingSaveWorkItem = nil
-        guard hasUnsavedChanges, let pageID = currentPageID else { return }
+        guard hasUnsavedChanges, let pageID else { return }
         hasUnsavedChanges = false
         isUpdatingFromCanvas = true
         onDrawingChanged?(pageID, canvasView.drawing)
         isUpdatingFromCanvas = false
-    }
-
-    private func ensurePaperAtBack() {
-        if canvasView.subviews.first !== paperView {
-            canvasView.sendSubviewToBack(paperView)
-        }
-        imageLayerController.ensureLayerOrder()
     }
 
     // MARK: - PKCanvasViewDelegate
@@ -417,8 +400,8 @@ final class NiraNotebookPageView: UIView, PKCanvasViewDelegate {
     func canvasViewDidBeginUsingTool(_ canvasView: PKCanvasView) {
         requestFocus()
         imageLayerController.deselect()
-        if let pageID = currentPageID {
-            onPageBecameActive?(pageID)
+        if let pageID {
+            onPageBecameActive?(pageIndex, pageID)
         }
     }
 
@@ -432,7 +415,6 @@ final class NiraNotebookPageView: UIView, PKCanvasViewDelegate {
         )
         isUpdatingFromCanvas = false
 
-        // Laser Pointer trails are ephemeral and never dirty or persist the page
         if result == .ephemeralLaser {
             return
         }
@@ -443,11 +425,626 @@ final class NiraNotebookPageView: UIView, PKCanvasViewDelegate {
     }
 }
 
-/// Live interactive PencilKit canvas for an active/adjacent notebook page in the vertical feed.
+private struct NotebookTranslationState {
+    let pageID: UUID
+    let blocks: [TranslatedTextBlock]
+    let backgroundColor: UIColor
+    let textColor: UIColor
+    var isVisible: Bool
+}
+
+/// Single native UIKit `UIScrollView` continuous vertical notebook container.
+/// Stacks all notebook pages vertically with 16 pt spacing inside one zoomable `pagesContentView`,
+/// handles all scrolling & 2-finger pinch-zoom smoothly (`0.75x`–`4.0x`, `bouncesZoom = true`,
+/// `decelerationRate = .normal`), and virtualizes off-screen pages outside the visible `±1` window.
+final class NiraNotebookScrollContainerView: UIView, UIScrollViewDelegate {
+    let scrollView = UIScrollView()
+    let pagesContentView = UIView()
+    private let addPageButton = UIButton(type: .system)
+
+    weak var toolPickerManager: WorkspaceToolPickerManager?
+    weak var store: LibraryStore?
+    weak var controller: NotebookCanvasController?
+    var paneSlot: EditorPaneSlot = .primary
+    var onAddPageAtEnd: (() -> Void)?
+
+    private var documentID: UUID?
+    private var pageIDs: [UUID] = []
+    private var paperColor: PaperColor = .white
+    private var paperTemplate: PaperTemplate = .lined
+    private var pageSize: CGSize = PageOrientation.portrait.pageSize
+    private var pencilOnlyMode: Bool = false
+    private var pendingInitialPageIndex: Int = 0
+
+    private var pageFrames: [CGRect] = []
+    private var placeholderViews: [UIView] = []
+    private var mountedSlots: [Int: NotebookPageSlotView] = [:]
+    private var baseContentSize: CGSize = .zero
+    private var activePageIndex: Int = 0
+    private var hasAppliedInitialFit: Bool = false
+    private var lastBoundsSize: CGSize = .zero
+    private var translationState: NotebookTranslationState?
+
+    private let pageSpacing: CGFloat = 16
+    private let topPadding: CGFloat = 16
+    private let addButtonTopGap: CGFloat = 20
+    private let addButtonHeight: CGFloat = 52
+    private let bottomPadding: CGFloat = 44
+
+    var activeSlotView: NotebookPageSlotView? {
+        if let slot = mountedSlots[activePageIndex] {
+            return slot
+        }
+        return mountedSlots.sorted(by: { $0.key < $1.key }).first?.value
+    }
+
+    override init(frame: CGRect) {
+        super.init(frame: frame)
+        setupViews()
+    }
+
+    required init?(coder: NSCoder) {
+        super.init(coder: coder)
+        setupViews()
+    }
+
+    private func setupViews() {
+        backgroundColor = UIColor.systemGroupedBackground
+
+        scrollView.translatesAutoresizingMaskIntoConstraints = false
+        scrollView.backgroundColor = .clear
+        scrollView.delegate = self
+        scrollView.minimumZoomScale = 0.75
+        scrollView.maximumZoomScale = 4.0
+        scrollView.bouncesZoom = true
+        scrollView.bounces = true
+        scrollView.alwaysBounceVertical = true
+        scrollView.alwaysBounceHorizontal = false
+        scrollView.decelerationRate = .normal
+        scrollView.delaysContentTouches = false
+        scrollView.contentInsetAdjustmentBehavior = .never
+        scrollView.showsVerticalScrollIndicator = true
+        scrollView.showsHorizontalScrollIndicator = true
+        // Restrict scroll pan to finger touches only so Apple Pencil always draws immediately
+        scrollView.panGestureRecognizer.allowedTouchTypes = [NSNumber(value: UITouch.TouchType.direct.rawValue)]
+
+        addSubview(scrollView)
+        NSLayoutConstraint.activate([
+            scrollView.topAnchor.constraint(equalTo: topAnchor),
+            scrollView.leadingAnchor.constraint(equalTo: leadingAnchor),
+            scrollView.trailingAnchor.constraint(equalTo: trailingAnchor),
+            scrollView.bottomAnchor.constraint(equalTo: bottomAnchor)
+        ])
+
+        pagesContentView.backgroundColor = .clear
+        scrollView.addSubview(pagesContentView)
+
+        var buttonConfig = UIButton.Configuration.tinted()
+        buttonConfig.title = "Yeni Sayfa Ekle"
+        buttonConfig.image = UIImage(systemName: "plus.circle.fill")
+        buttonConfig.imagePadding = 8
+        buttonConfig.cornerStyle = .large
+        buttonConfig.baseForegroundColor = .systemBlue
+        buttonConfig.baseBackgroundColor = UIColor.systemBlue.withAlphaComponent(0.14)
+        addPageButton.configuration = buttonConfig
+        addPageButton.addTarget(self, action: #selector(handleAddPageTapped), for: .touchUpInside)
+        pagesContentView.addSubview(addPageButton)
+    }
+
+    @objc private func handleAddPageTapped() {
+        persistAllMountedDrawingsNow()
+        onAddPageAtEnd?()
+    }
+
+    override func layoutSubviews() {
+        super.layoutSubviews()
+        guard bounds.width > 10, bounds.height > 10 else { return }
+
+        let boundsChanged = abs(lastBoundsSize.width - bounds.width) > 0.5
+            || abs(lastBoundsSize.height - bounds.height) > 0.5
+
+        if !hasAppliedInitialFit, !pageFrames.isEmpty {
+            hasAppliedInitialFit = true
+            lastBoundsSize = bounds.size
+            fitWidthToViewport(animated: false)
+            if pendingInitialPageIndex > 0 && pendingInitialPageIndex < pageFrames.count {
+                scrollToPage(pendingInitialPageIndex, animated: false)
+            }
+            updateVisiblePages(force: true)
+            if let slot = activeSlotView {
+                slot.requestFocus()
+            }
+        } else if boundsChanged {
+            lastBoundsSize = bounds.size
+            updateZoomLimitsForViewport()
+            updateContentInsets()
+            updateVisiblePages(force: false)
+        }
+    }
+
+    // MARK: - Configuration & Sync
+
+    func configure(
+        documentID: UUID,
+        pageIDs: [UUID],
+        initialPageIndex: Int,
+        paperColor: PaperColor,
+        paperTemplate: PaperTemplate,
+        orientation: PageOrientation,
+        pencilOnlyMode: Bool
+    ) {
+        let isNewDocument = self.documentID != documentID
+        let newPageSize = orientation.pageSize
+        let pageSizeChanged = abs(self.pageSize.width - newPageSize.width) > 0.5
+            || abs(self.pageSize.height - newPageSize.height) > 0.5
+        let pagesChanged = self.pageIDs != pageIDs
+        let styleChanged = self.paperColor != paperColor || self.paperTemplate != paperTemplate
+        let policyChanged = self.pencilOnlyMode != pencilOnlyMode
+
+        if isNewDocument {
+            persistAllMountedDrawingsNow()
+            unmountAllSlots()
+            translationState = nil
+            self.documentID = documentID
+            self.pendingInitialPageIndex = max(0, min(initialPageIndex, max(pageIDs.count - 1, 0)))
+            self.activePageIndex = self.pendingInitialPageIndex
+            self.hasAppliedInitialFit = false
+            controller?.syncCurrentPageIndexAsync(self.activePageIndex)
+        }
+
+        self.paperColor = paperColor
+        self.paperTemplate = paperTemplate
+        self.pageSize = newPageSize
+        self.pencilOnlyMode = pencilOnlyMode
+
+        if isNewDocument || policyChanged {
+            applyPencilOnlyPolicy()
+        }
+
+        if isNewDocument || pagesChanged || pageSizeChanged {
+            // Reconcile mounted slots if pages were added/deleted/reordered
+            if !isNewDocument {
+                reconcileMountedSlots(oldIDs: self.pageIDs, newIDs: pageIDs)
+            }
+            self.pageIDs = pageIDs
+            rebuildPageLayoutPreservingViewport()
+            if !isNewDocument {
+                updateVisiblePages(force: true)
+            } else if bounds.width > 10 && bounds.height > 10 {
+                hasAppliedInitialFit = true
+                lastBoundsSize = bounds.size
+                fitWidthToViewport(animated: false)
+                if pendingInitialPageIndex > 0 && pendingInitialPageIndex < pageFrames.count {
+                    scrollToPage(pendingInitialPageIndex, animated: false)
+                }
+                updateVisiblePages(force: true)
+                activeSlotView?.requestFocus()
+            }
+        }
+
+        if styleChanged {
+            for placeholder in placeholderViews {
+                placeholder.backgroundColor = paperColor.uiColor
+            }
+            for slot in mountedSlots.values {
+                slot.paperColor = paperColor
+                slot.paperTemplate = paperTemplate
+                slot.pageSize = newPageSize
+            }
+        }
+    }
+
+    private func applyPencilOnlyPolicy() {
+        // When Apple Pencil only mode is active, 1 finger scrolls smoothly; otherwise 1 finger draws and 2 fingers scroll/zoom
+        scrollView.panGestureRecognizer.minimumNumberOfTouches = pencilOnlyMode ? 1 : 2
+        for slot in mountedSlots.values {
+            slot.setPencilOnly(pencilOnlyMode)
+        }
+    }
+
+    private func reconcileMountedSlots(oldIDs: [UUID], newIDs: [UUID]) {
+        var newIndexByID: [UUID: Int] = [:]
+        for (idx, id) in newIDs.enumerated() {
+            newIndexByID[id] = idx
+        }
+
+        var remapped: [Int: NotebookPageSlotView] = [:]
+        for (_, slot) in mountedSlots {
+            if let pid = slot.pageID, let newIdx = newIndexByID[pid] {
+                remapped[newIdx] = slot
+            } else {
+                slot.persistCurrentDrawingNow()
+                slot.cancelPendingWork()
+                toolPickerManager?.unregisterCanvas(slot.canvasView)
+                slot.removeFromSuperview()
+            }
+        }
+        mountedSlots = remapped
+    }
+
+    private func rebuildPageLayoutPreservingViewport() {
+        // Rebuild placeholder views count
+        while placeholderViews.count > pageIDs.count {
+            placeholderViews.removeLast().removeFromSuperview()
+        }
+        while placeholderViews.count < pageIDs.count {
+            let v = UIView()
+            v.backgroundColor = paperColor.uiColor
+            v.layer.cornerRadius = 4
+            v.layer.shadowColor = UIColor.black.cgColor
+            v.layer.shadowOpacity = 0.12
+            v.layer.shadowRadius = 8
+            v.layer.shadowOffset = CGSize(width: 0, height: 3)
+            v.isUserInteractionEnabled = false
+            pagesContentView.insertSubview(v, at: 0)
+            placeholderViews.append(v)
+        }
+
+        let contentWidth = max(pageSize.width, 320)
+        var frames: [CGRect] = []
+        frames.reserveCapacity(pageIDs.count)
+
+        var y = topPadding
+        for i in 0..<pageIDs.count {
+            let x = (contentWidth - pageSize.width) * 0.5
+            let frame = CGRect(x: x, y: y, width: pageSize.width, height: pageSize.height)
+            frames.append(frame)
+            placeholderViews[i].frame = frame
+            placeholderViews[i].backgroundColor = paperColor.uiColor
+            y += pageSize.height
+            if i < pageIDs.count - 1 {
+                y += pageSpacing
+            }
+        }
+        pageFrames = frames
+
+        let buttonWidth = min(pageSize.width * 0.55, 340)
+        addPageButton.frame = CGRect(
+            x: (contentWidth - buttonWidth) * 0.5,
+            y: y + addButtonTopGap,
+            width: buttonWidth,
+            height: addButtonHeight
+        )
+        pagesContentView.bringSubviewToFront(addPageButton)
+
+        let totalHeight = y + addButtonTopGap + addButtonHeight + bottomPadding
+        baseContentSize = CGSize(width: contentWidth, height: totalHeight)
+
+        // Update pagesContentView bounds/center & scrollView.contentSize WITHOUT altering zoomScale or contentOffset
+        let currentZoom = max(scrollView.zoomScale, 0.01)
+        pagesContentView.bounds = CGRect(origin: .zero, size: baseContentSize)
+        pagesContentView.center = CGPoint(
+            x: baseContentSize.width * currentZoom * 0.5,
+            y: baseContentSize.height * currentZoom * 0.5
+        )
+        scrollView.contentSize = CGSize(
+            width: baseContentSize.width * currentZoom,
+            height: baseContentSize.height * currentZoom
+        )
+
+        for (idx, slot) in mountedSlots where idx < pageFrames.count {
+            slot.frame = pageFrames[idx]
+            slot.pageSize = pageSize
+        }
+
+        updateZoomLimitsForViewport()
+        updateContentInsets()
+    }
+
+    // MARK: - Zoom & Centering
+
+    private func computeMinZoomScale() -> CGFloat {
+        guard bounds.width > 10, baseContentSize.width > 0 else { return 0.75 }
+        let fitWidth = max((bounds.width - 32) / baseContentSize.width, 0.35)
+        // Standard full-screen min zoom is 0.75; allow smaller only in narrow Split View panes so page width still fits
+        return min(0.75, fitWidth)
+    }
+
+    private func updateZoomLimitsForViewport() {
+        let minScale = computeMinZoomScale()
+        if abs(scrollView.minimumZoomScale - minScale) > 0.001 {
+            scrollView.minimumZoomScale = minScale
+        }
+        if abs(scrollView.maximumZoomScale - 4.0) > 0.001 {
+            scrollView.maximumZoomScale = 4.0
+        }
+    }
+
+    func fitWidthToViewport(animated: Bool) {
+        guard bounds.width > 10, baseContentSize.width > 0 else { return }
+        updateZoomLimitsForViewport()
+        let widthScale = max((bounds.width - 32) / baseContentSize.width, scrollView.minimumZoomScale)
+        let targetScale = min(max(widthScale, scrollView.minimumZoomScale), 1.05)
+        scrollView.setZoomScale(targetScale, animated: animated)
+        updateContentInsets()
+        if !animated {
+            applyCrispnessToMountedSlots(scale: targetScale)
+        }
+    }
+
+    private func updateContentInsets() {
+        let scaledWidth = baseContentSize.width * scrollView.zoomScale
+        let scaledHeight = baseContentSize.height * scrollView.zoomScale
+
+        let horizontalInset = max((bounds.width - scaledWidth) * 0.5, 12)
+        let topInset = max((bounds.height - scaledHeight) * 0.5, 0)
+        let bottomInset: CGFloat = 16
+
+        let current = scrollView.contentInset
+        if abs(current.top - topInset) > 0.5
+            || abs(current.left - horizontalInset) > 0.5
+            || abs(current.bottom - bottomInset) > 0.5
+            || abs(current.right - horizontalInset) > 0.5 {
+            scrollView.contentInset = UIEdgeInsets(
+                top: topInset,
+                left: horizontalInset,
+                bottom: bottomInset,
+                right: horizontalInset
+            )
+        }
+    }
+
+    // MARK: - Windowed Virtualization (±1 around visible pages)
+
+    private func updateVisiblePages(force: Bool) {
+        guard !pageFrames.isEmpty, let documentID, let store else { return }
+
+        let zoom = max(scrollView.zoomScale, 0.01)
+        let visibleTop = scrollView.contentOffset.y / zoom
+        let visibleBottom = (scrollView.contentOffset.y + bounds.height) / zoom
+        let visibleCenterY = (visibleTop + visibleBottom) * 0.5
+
+        var firstVisible = pageFrames.count - 1
+        var lastVisible = 0
+        var bestIndex = activePageIndex
+        var bestDistance = CGFloat.greatestFiniteMagnitude
+
+        for (index, frame) in pageFrames.enumerated() {
+            let dist = abs(frame.midY - visibleCenterY)
+            if dist < bestDistance {
+                bestDistance = dist
+                bestIndex = index
+            }
+            if frame.maxY >= visibleTop - 120 && frame.minY <= visibleBottom + 120 {
+                firstVisible = min(firstVisible, index)
+                lastVisible = max(lastVisible, index)
+            }
+        }
+
+        if firstVisible > lastVisible {
+            firstVisible = bestIndex
+            lastVisible = bestIndex
+        }
+
+        let mountStart = max(0, firstVisible - 1)
+        let mountEnd = min(pageFrames.count - 1, lastVisible + 1)
+        let desiredIndices = Set(mountStart...mountEnd)
+
+        // Unmount slots outside the ±1 window
+        for (idx, slot) in mountedSlots where !desiredIndices.contains(idx) {
+            slot.persistCurrentDrawingNow()
+            slot.cancelPendingWork()
+            toolPickerManager?.unregisterCanvas(slot.canvasView)
+            slot.removeFromSuperview()
+            mountedSlots.removeValue(forKey: idx)
+        }
+
+        // Mount slots newly inside the ±1 window
+        for idx in mountStart...mountEnd where idx < pageIDs.count {
+            let pid = pageIDs[idx]
+            if let existing = mountedSlots[idx] {
+                if force || existing.pageID != pid {
+                    existing.frame = pageFrames[idx]
+                    existing.loadPage(
+                        pageIndex: idx,
+                        pageID: pid,
+                        drawingURL: store.notebookDrawingURL(documentID: documentID, pageID: pid)
+                    )
+                    applyTranslationOverlay(to: existing)
+                }
+            } else {
+                let slot = NotebookPageSlotView(frame: pageFrames[idx])
+                slot.documentID = documentID
+                slot.store = store
+                slot.paneSlot = paneSlot
+                slot.toolPickerManager = toolPickerManager
+                slot.pageSize = pageSize
+                slot.paperColor = paperColor
+                slot.paperTemplate = paperTemplate
+                slot.setPencilOnly(pencilOnlyMode)
+
+                slot.onDrawingChanged = { [weak self] pageID, drawing in
+                    self?.store?.saveNotebookDrawing(drawing, documentID: documentID, pageID: pageID)
+                }
+                slot.onUndoStateChanged = { [weak self] in
+                    self?.controller?.refreshUndoState()
+                }
+                slot.onPageBecameActive = { [weak self] activeIdx, _ in
+                    self?.setActivePageIndex(activeIdx)
+                }
+
+                pagesContentView.addSubview(slot)
+                pagesContentView.bringSubviewToFront(addPageButton)
+                mountedSlots[idx] = slot
+
+                toolPickerManager?.registerCanvas(slot.canvasView)
+                slot.loadPage(
+                    pageIndex: idx,
+                    pageID: pid,
+                    drawingURL: store.notebookDrawingURL(documentID: documentID, pageID: pid)
+                )
+                slot.applyZoomCrispness(scale: scrollView.zoomScale)
+                applyTranslationOverlay(to: slot)
+            }
+        }
+
+        setActivePageIndex(bestIndex)
+    }
+
+    private func setActivePageIndex(_ index: Int) {
+        let clamped = min(max(index, 0), max(pageIDs.count - 1, 0))
+        guard activePageIndex != clamped else { return }
+        activePageIndex = clamped
+        controller?.syncCurrentPageIndexAsync(clamped)
+        controller?.refreshUndoState()
+    }
+
+    private func applyCrispnessToMountedSlots(scale: CGFloat) {
+        for slot in mountedSlots.values {
+            slot.applyZoomCrispness(scale: scale)
+        }
+    }
+
+    // MARK: - Navigation & Actions
+
+    func scrollToPage(_ index: Int, animated: Bool) {
+        guard !pageFrames.isEmpty else { return }
+        let clamped = min(max(index, 0), pageFrames.count - 1)
+        let targetFrame = pageFrames[clamped]
+        let zoom = max(scrollView.zoomScale, 0.01)
+
+        let rawY = targetFrame.minY * zoom - 12
+        let minY = -scrollView.contentInset.top
+        let maxY = max(minY, scrollView.contentSize.height + scrollView.contentInset.bottom - bounds.height)
+        let clampedY = min(max(rawY, minY), maxY)
+
+        scrollView.setContentOffset(CGPoint(x: scrollView.contentOffset.x, y: clampedY), animated: animated)
+        setActivePageIndex(clamped)
+        updateVisiblePages(force: false)
+    }
+
+    func scrollToPage(id: UUID, animated: Bool) {
+        guard let idx = pageIDs.firstIndex(of: id) else { return }
+        scrollToPage(idx, animated: animated)
+    }
+
+    func undoActivePage() {
+        guard let slot = activeSlotView else { return }
+        slot.requestFocus()
+        slot.canvasView.undoManager?.undo()
+        slot.markDirtyAndPersistNow()
+        controller?.refreshUndoState()
+    }
+
+    func redoActivePage() {
+        guard let slot = activeSlotView else { return }
+        slot.requestFocus()
+        slot.canvasView.undoManager?.redo()
+        slot.markDirtyAndPersistNow()
+        controller?.refreshUndoState()
+    }
+
+    func clearActivePage() {
+        guard let slot = activeSlotView else { return }
+        guard !slot.canvasView.drawing.strokes.isEmpty else { return }
+        slot.canvasView.drawing = PKDrawing()
+        slot.markDirtyAndPersistNow()
+        controller?.refreshUndoState()
+    }
+
+    func requestFocusOnActivePage() {
+        activeSlotView?.requestFocus()
+    }
+
+    func insertImagesOnActivePage(_ images: [UIImage]) {
+        activeSlotView?.insertImages(images)
+    }
+
+    func persistAllMountedDrawingsNow() {
+        for slot in mountedSlots.values {
+            slot.persistCurrentDrawingNow()
+        }
+    }
+
+    func cancelAndTeardown() {
+        persistAllMountedDrawingsNow()
+        unmountAllSlots()
+    }
+
+    private func unmountAllSlots() {
+        for slot in mountedSlots.values {
+            slot.cancelPendingWork()
+            toolPickerManager?.unregisterCanvas(slot.canvasView)
+            slot.removeFromSuperview()
+        }
+        mountedSlots.removeAll()
+    }
+
+    // MARK: - In-Place Translation Overlay
+
+    func setInPlaceTranslation(
+        pageID: UUID,
+        blocks: [TranslatedTextBlock],
+        backgroundColor: UIColor,
+        textColor: UIColor,
+        visible: Bool
+    ) {
+        translationState = NotebookTranslationState(
+            pageID: pageID,
+            blocks: blocks,
+            backgroundColor: backgroundColor,
+            textColor: textColor,
+            isVisible: visible
+        )
+        for slot in mountedSlots.values {
+            applyTranslationOverlay(to: slot)
+        }
+    }
+
+    func setInPlaceTranslationVisible(_ visible: Bool) {
+        translationState?.isVisible = visible
+        for slot in mountedSlots.values {
+            applyTranslationOverlay(to: slot)
+        }
+    }
+
+    func clearInPlaceTranslation() {
+        translationState = nil
+        for slot in mountedSlots.values {
+            slot.translationOverlayView.clear()
+        }
+    }
+
+    private func applyTranslationOverlay(to slot: NotebookPageSlotView) {
+        if let state = translationState, slot.pageID == state.pageID {
+            slot.translationOverlayView.configure(
+                blocks: state.blocks,
+                backgroundColor: state.backgroundColor,
+                textColor: state.textColor,
+                isVisible: state.isVisible
+            )
+            slot.translationOverlayView.applyZoomScale(scrollView.zoomScale)
+        } else {
+            slot.translationOverlayView.clear()
+        }
+    }
+
+    // MARK: - UIScrollViewDelegate
+
+    func viewForZooming(in scrollView: UIScrollView) -> UIView? {
+        pagesContentView
+    }
+
+    func scrollViewDidScroll(_ scrollView: UIScrollView) {
+        updateVisiblePages(force: false)
+    }
+
+    func scrollViewDidZoom(_ scrollView: UIScrollView) {
+        updateContentInsets()
+    }
+
+    func scrollViewDidEndZooming(_ scrollView: UIScrollView, with view: UIView?, atScale scale: CGFloat) {
+        updateContentInsets()
+        applyCrispnessToMountedSlots(scale: scale)
+        updateVisiblePages(force: false)
+    }
+}
+
+/// Native single-`UIScrollView` continuous vertical notebook canvas.
 struct NotebookCanvasView: UIViewRepresentable {
     let documentID: UUID
-    let pageID: UUID
-    let drawingURL: URL
+    let pageIDs: [UUID]
+    let initialPageIndex: Int
     let paperColor: PaperColor
     let paperTemplate: PaperTemplate
     let orientation: PageOrientation
@@ -456,32 +1053,17 @@ struct NotebookCanvasView: UIViewRepresentable {
     let toolPickerManager: WorkspaceToolPickerManager
     let store: LibraryStore
     let controller: NotebookCanvasController
-    let onPageBecameActive: (UUID) -> Void
-    let saveDrawing: (UUID, PKDrawing) -> Void
+    let onAddPageAtEnd: () -> Void
 
-    func makeUIView(context: Context) -> NiraNotebookPageView {
-        let container = NiraNotebookPageView()
-        container.documentID = documentID
-        container.store = store
+    func makeUIView(context: Context) -> NiraNotebookScrollContainerView {
+        let container = NiraNotebookScrollContainerView()
         container.paneSlot = paneSlot
         container.toolPickerManager = toolPickerManager
-        container.pageSize = orientation.pageSize
-        container.paperColor = paperColor
-        container.paperTemplate = paperTemplate
-        container.setPencilOnly(pencilOnlyMode)
+        container.store = store
+        container.controller = controller
+        container.onAddPageAtEnd = onAddPageAtEnd
 
-        container.onDrawingChanged = { pageID, drawing in
-            saveDrawing(pageID, drawing)
-        }
-        container.onUndoStateChanged = { [weak controller] in
-            controller?.refreshUndoState()
-        }
-        container.onPageBecameActive = { pageID in
-            onPageBecameActive(pageID)
-        }
-
-        controller.register(container, for: pageID)
-        toolPickerManager.registerCanvas(container.canvasView)
+        controller.containerView = container
         toolPickerManager.registerUndoRedoHandlers(
             for: paneSlot,
             undo: { [weak controller] in controller?.undo() },
@@ -490,31 +1072,27 @@ struct NotebookCanvasView: UIViewRepresentable {
         toolPickerManager.registerInsertImagesHandler(for: paneSlot) { [weak controller] images in
             controller?.insertImages(images)
         }
-        container.loadPage(pageID: pageID, drawingURL: drawingURL)
+
+        container.configure(
+            documentID: documentID,
+            pageIDs: pageIDs,
+            initialPageIndex: initialPageIndex,
+            paperColor: paperColor,
+            paperTemplate: paperTemplate,
+            orientation: orientation,
+            pencilOnlyMode: pencilOnlyMode
+        )
         return container
     }
 
-    func updateUIView(_ uiView: NiraNotebookPageView, context: Context) {
-        uiView.documentID = documentID
-        uiView.store = store
+    func updateUIView(_ uiView: NiraNotebookScrollContainerView, context: Context) {
+        controller.containerView = uiView
         uiView.paneSlot = paneSlot
         uiView.toolPickerManager = toolPickerManager
-        uiView.pageSize = orientation.pageSize
-        uiView.paperColor = paperColor
-        uiView.paperTemplate = paperTemplate
-        uiView.setPencilOnly(pencilOnlyMode)
+        uiView.store = store
+        uiView.controller = controller
+        uiView.onAddPageAtEnd = onAddPageAtEnd
 
-        uiView.onDrawingChanged = { pageID, drawing in
-            saveDrawing(pageID, drawing)
-        }
-        uiView.onUndoStateChanged = { [weak controller] in
-            controller?.refreshUndoState()
-        }
-        uiView.onPageBecameActive = { pageID in
-            onPageBecameActive(pageID)
-        }
-
-        controller.register(uiView, for: pageID)
         toolPickerManager.registerUndoRedoHandlers(
             for: paneSlot,
             undo: { [weak controller] in controller?.undo() },
@@ -524,54 +1102,19 @@ struct NotebookCanvasView: UIViewRepresentable {
             controller?.insertImages(images)
         }
 
-        if uiView.currentPageID != pageID {
-            uiView.loadPage(pageID: pageID, drawingURL: drawingURL)
-        }
+        // Never touches zoomScale or contentOffset on SwiftUI state refreshes
+        uiView.configure(
+            documentID: documentID,
+            pageIDs: pageIDs,
+            initialPageIndex: initialPageIndex,
+            paperColor: paperColor,
+            paperTemplate: paperTemplate,
+            orientation: orientation,
+            pencilOnlyMode: pencilOnlyMode
+        )
     }
 
-    static func dismantleUIView(_ uiView: NiraNotebookPageView, coordinator: ()) {
-        let oldID = uiView.currentPageID
-        uiView.persistCurrentDrawingNow()
-        uiView.cancelPendingWork()
-        uiView.toolPickerManager?.unregisterCanvas(uiView.canvasView)
-        if let oldID {
-            // Weak box automatically cleans up; explicit unregister keeps dictionary compact
-            _ = oldID
-        }
-    }
-}
-
-/// Lightweight off-screen page preview used for distant notebook pages (`abs(index - activeIndex) > 1`)
-/// so notebooks with dozens of pages stay silky smooth with zero Main Thread stalls.
-struct StaticNotebookPagePreviewView: View {
-    let document: NoteDocument
-    let pageID: UUID
-    let store: LibraryStore
-
-    @State private var renderedImage: UIImage?
-
-    var body: some View {
-        ZStack {
-            if let image = renderedImage {
-                Image(uiImage: image)
-                    .resizable()
-                    .scaledToFill()
-            } else {
-                PaperPreviewView(
-                    paperColor: document.paperColor,
-                    paperTemplate: document.paperTemplate,
-                    orientation: document.pageOrientation,
-                    cornerRadius: 6
-                )
-            }
-        }
-        .task(id: "\(pageID.uuidString)-\(document.paperTemplate.rawValue)-\(document.paperColor.rawValue)") {
-            renderedImage = await PageSnapshotRenderer.renderNotebookPage(
-                document: document,
-                pageID: pageID,
-                store: store,
-                scale: 1.0
-            )
-        }
+    static func dismantleUIView(_ uiView: NiraNotebookScrollContainerView, coordinator: ()) {
+        uiView.cancelAndTeardown()
     }
 }

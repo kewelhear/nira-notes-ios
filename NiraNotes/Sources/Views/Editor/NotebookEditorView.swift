@@ -35,10 +35,6 @@ struct NotebookEditorView: View {
     var onSwitchDocument: (() -> Void)? = nil
     var onClosePane: (() -> Void)? = nil
 
-    @State private var currentPageIndex: Int = 0
-    @State private var zoomScale: CGFloat = 1.0
-    @State private var gestureBaseZoom: CGFloat?
-    @State private var scrollTargetPageID: UUID?
     @State private var didPerformInitialAppear: Bool = false
 
     @State private var activeSheet: NotebookModalSheet?
@@ -51,6 +47,7 @@ struct NotebookEditorView: View {
     @State private var isExtractingInPlace: Bool = false
     @State private var inPlaceTranslationPageID: UUID?
     @State private var inPlaceTranslationData: PositionedPageText?
+    @State private var showInPlaceTranslation: Bool = true
     @State private var inPlaceNoticeMessage: String?
 
     @State private var isExportingPDF: Bool = false
@@ -81,27 +78,21 @@ struct NotebookEditorView: View {
             didPerformInitialAppear = true
             if let doc = document {
                 let idx = min(doc.lastViewedPageIndex, max(doc.pages.count - 1, 0))
-                currentPageIndex = idx
-                if idx < doc.pages.count {
-                    canvasController.activePageID = doc.pages[idx].id
-                    if idx > 0 {
-                        scrollTargetPageID = doc.pages[idx].id
-                    }
-                }
+                canvasController.currentPageIndex = idx
                 publishPaneContext(for: doc, pageIndex: idx)
             }
         }
         .onDisappear {
             canvasController.saveNow()
             store.flushPendingDrawingWrites()
-            store.updateLastViewedPage(documentID: documentID, pageIndex: currentPageIndex)
+            store.updateLastViewedPage(documentID: documentID, pageIndex: canvasController.currentPageIndex)
             store.touchDocument(documentID)
         }
     }
 
     @ViewBuilder
     private func editorContent(for doc: NoteDocument) -> some View {
-        let safeIndex = min(max(currentPageIndex, 0), max(doc.pages.count - 1, 0))
+        let safeIndex = min(max(canvasController.currentPageIndex, 0), max(doc.pages.count - 1, 0))
         let currentPage = doc.pages[safeIndex]
 
         ZStack {
@@ -117,163 +108,48 @@ struct NotebookEditorView: View {
                     }
                 }
 
-                ZStack {
-                    // Continuous Vertical Scrolling Notebook Feed with fixed 2D axes
-                    // (never dynamically switches axes so UIScrollView is never recreated during zoom/draw)
-                    GeometryReader { geo in
-                        let baseWidth = max(min(geo.size.width - 36, 920), 260)
-                        let renderedPageWidth = baseWidth * zoomScale
-                        let renderedPageHeight = renderedPageWidth / doc.pageOrientation.aspectRatio
-
-                        ScrollViewReader { proxy in
-                            ScrollView([.vertical, .horizontal], showsIndicators: true) {
-                                LazyVStack(spacing: 28) {
-                                    ForEach(doc.pages) { page in
-                                        let index = doc.pages.firstIndex(where: { $0.id == page.id }) ?? 0
-                                        let isCanvasWindow = abs(index - safeIndex) <= 1
-
-                                        VStack(spacing: 8) {
-                                            // Page header badge
-                                            HStack(spacing: 8) {
-                                                Text("Sayfa \(index + 1) / \(doc.pages.count)")
-                                                    .font(.caption.monospacedDigit().weight(.semibold))
-                                                    .foregroundStyle(index == safeIndex ? Color.accentColor : Color.secondary)
-                                                    .padding(.horizontal, 10)
-                                                    .padding(.vertical, 3)
-                                                    .background(
-                                                        Capsule()
-                                                            .fill(index == safeIndex
-                                                                  ? Color.accentColor.opacity(0.14)
-                                                                  : Color(uiColor: .secondarySystemFill))
-                                                    )
-                                                Spacer()
-                                            }
-                                            .frame(width: renderedPageWidth)
-
-                                            // Page canvas or lightweight static preview
-                                            ZStack {
-                                                if isCanvasWindow {
-                                                    NotebookCanvasView(
-                                                        documentID: doc.id,
-                                                        pageID: page.id,
-                                                        drawingURL: store.notebookDrawingURL(documentID: doc.id, pageID: page.id),
-                                                        paperColor: doc.paperColor,
-                                                        paperTemplate: doc.paperTemplate,
-                                                        orientation: doc.pageOrientation,
-                                                        pencilOnlyMode: store.pencilOnlyMode,
-                                                        paneSlot: paneSlot,
-                                                        toolPickerManager: toolPickerManager,
-                                                        store: store,
-                                                        controller: canvasController,
-                                                        onPageBecameActive: { activeID in
-                                                            activatePage(pageID: activeID, in: doc)
-                                                        },
-                                                        saveDrawing: { pageID, drawing in
-                                                            store.saveNotebookDrawing(drawing, documentID: doc.id, pageID: pageID)
-                                                        }
-                                                    )
-                                                } else {
-                                                    StaticNotebookPagePreviewView(
-                                                        document: doc,
-                                                        pageID: page.id,
-                                                        store: store
-                                                    )
-                                                    .contentShape(Rectangle())
-                                                    .onTapGesture {
-                                                        activatePage(pageID: page.id, in: doc)
-                                                    }
-                                                }
-
-                                                // Direct In-Place Translation Overlay right on top of this page
-                                                if inPlaceTranslationPageID == page.id,
-                                                   let translationData = inPlaceTranslationData {
-                                                    InPlaceTranslationOverlayView(
-                                                        positionedPage: translationData,
-                                                        pageBackgroundColor: doc.paperColor.swiftUIColor,
-                                                        pageTextColor: doc.paperColor.isDark ? Color.white : Color.black,
-                                                        sourceLabel: "\(doc.title) • Sayfa \(index + 1)",
-                                                        aiSettings: aiSettings,
-                                                        onDismiss: {
-                                                            clearInPlaceTranslation()
-                                                        }
-                                                    )
-                                                }
-                                            }
-                                            .frame(width: renderedPageWidth, height: renderedPageHeight)
-                                            .clipShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
-                                            .shadow(color: Color.black.opacity(0.12), radius: 8, x: 0, y: 3)
-                                            .onAppear {
-                                                // Gently track visible page when scrolling through multi-page notebooks
-                                                if abs(index - currentPageIndex) >= 2 {
-                                                    DispatchQueue.main.async {
-                                                        currentPageIndex = index
-                                                        canvasController.activePageID = page.id
-                                                    }
-                                                }
-                                            }
-                                        }
-                                        .id(page.id)
-                                    }
-
-                                    // Bottom "Yeni Sayfa Ekle (+)" Card Button
-                                    Button {
-                                        addNewPage(after: doc.pages.count - 1, scrollToNew: true)
-                                    } label: {
-                                        HStack(spacing: 10) {
-                                            Image(systemName: "plus.circle.fill")
-                                                .font(.title3)
-                                            Text("Yeni Sayfa Ekle")
-                                                .font(.subheadline.weight(.semibold))
-                                        }
-                                        .foregroundStyle(Color.accentColor)
-                                        .frame(width: min(renderedPageWidth, 340))
-                                        .padding(.vertical, 14)
-                                        .background(
-                                            RoundedRectangle(cornerRadius: 14, style: .continuous)
-                                                .fill(Color.accentColor.opacity(0.10))
-                                                .overlay(
-                                                    RoundedRectangle(cornerRadius: 14, style: .continuous)
-                                                        .strokeBorder(
-                                                            Color.accentColor.opacity(0.30),
-                                                            style: StrokeStyle(lineWidth: 1.5, dash: [6, 4])
-                                                        )
-                                                )
-                                        )
-                                    }
-                                    .buttonStyle(.plain)
-                                    .padding(.top, 4)
-                                    .padding(.bottom, 48)
-                                }
-                                .frame(minWidth: geo.size.width)
-                                .padding(.vertical, 18)
-                                .padding(.horizontal, 16)
-                            }
-                            .scrollBounceBehavior(.basedOnSize)
-                            .simultaneousGesture(
-                                MagnificationGesture()
-                                    .onChanged { value in
-                                        if gestureBaseZoom == nil {
-                                            gestureBaseZoom = zoomScale
-                                        }
-                                        let base = gestureBaseZoom ?? zoomScale
-                                        zoomScale = min(max(base * value, 0.70), 2.50)
-                                    }
-                                    .onEnded { _ in
-                                        gestureBaseZoom = nil
-                                    }
-                            )
-                            .onChange(of: scrollTargetPageID) { _, targetID in
-                                guard let targetID else { return }
-                                withAnimation(.easeInOut(duration: 0.25)) {
-                                    proxy.scrollTo(targetID, anchor: .top)
-                                }
-                                DispatchQueue.main.async {
-                                    scrollTargetPageID = nil
-                                }
-                            }
+                ZStack(alignment: .top) {
+                    // Single native UIKit UIScrollView continuous vertical stack (0.75x–4.0x smooth zoom)
+                    NotebookCanvasView(
+                        documentID: doc.id,
+                        pageIDs: doc.pages.map(\.id),
+                        initialPageIndex: doc.lastViewedPageIndex,
+                        paperColor: doc.paperColor,
+                        paperTemplate: doc.paperTemplate,
+                        orientation: doc.pageOrientation,
+                        pencilOnlyMode: store.pencilOnlyMode,
+                        paneSlot: paneSlot,
+                        toolPickerManager: toolPickerManager,
+                        store: store,
+                        controller: canvasController,
+                        onAddPageAtEnd: {
+                            addNewPage(after: doc.pages.count - 1, scrollToNew: true)
                         }
-                    }
+                    )
                     .ignoresSafeArea(.container, edges: .bottom)
+
+                    if let targetPageID = inPlaceTranslationPageID,
+                       let translationData = inPlaceTranslationData {
+                        InPlaceTranslationControlBar(
+                            positionedPage: translationData,
+                            aiSettings: aiSettings,
+                            showTranslated: $showInPlaceTranslation,
+                            onBlocksTranslated: { blocks in
+                                canvasController.setInPlaceTranslation(
+                                    pageID: targetPageID,
+                                    blocks: blocks,
+                                    backgroundColor: doc.paperColor.uiColor,
+                                    textColor: doc.paperColor.isDark ? .white : .black,
+                                    visible: showInPlaceTranslation
+                                )
+                            },
+                            onDismiss: {
+                                clearInPlaceTranslation()
+                            }
+                        )
+                        .id(targetPageID)
+                        .zIndex(20)
+                    }
 
                     if isRegionTranslateActive {
                         RegionTranslationOverlayView(
@@ -323,7 +199,12 @@ struct NotebookEditorView: View {
             case .pageNavigator:
                 PageNavigatorSheet(
                     document: doc,
-                    currentPageIndex: $currentPageIndex,
+                    currentPageIndex: Binding(
+                        get: { safeIndex },
+                        set: { newIndex in
+                            jumpToPage(newIndex, in: doc)
+                        }
+                    ),
                     store: store,
                     onAddPage: {
                         addNewPage(after: safeIndex, scrollToNew: true)
@@ -372,13 +253,13 @@ struct NotebookEditorView: View {
         } message: {
             Text(exportErrorMessage ?? inPlaceNoticeMessage ?? "")
         }
-        .onChange(of: currentPageIndex) { _, newValue in
+        .onChange(of: canvasController.currentPageIndex) { _, newValue in
             let clamped = min(max(newValue, 0), max(doc.pages.count - 1, 0))
-            if clamped < doc.pages.count {
-                canvasController.activePageID = doc.pages[clamped].id
-            }
             // Do NOT mutate @Observable store.documents here (deferred to onDisappear/onClose)
             publishPaneContext(for: doc, pageIndex: clamped)
+        }
+        .onChange(of: showInPlaceTranslation) { _, newValue in
+            canvasController.setInPlaceTranslationVisible(newValue)
         }
         .onChange(of: doc.pages.count) { _, _ in
             publishPaneContext(for: doc, pageIndex: safeIndex)
@@ -808,11 +689,9 @@ struct NotebookEditorView: View {
             }
 
             Button {
-                withAnimation(.easeInOut(duration: 0.2)) {
-                    zoomScale = 1.0
-                }
+                canvasController.resetZoom()
             } label: {
-                Label("Yakınlaştırmayı Sıfırla (\(Int((zoomScale * 100).rounded()))%)", systemImage: "arrow.up.left.and.arrow.down.right")
+                Label("Sayfaya Sığdır", systemImage: "arrow.up.left.and.arrow.down.right")
             }
 
             Button {
@@ -857,27 +736,10 @@ struct NotebookEditorView: View {
 
     // MARK: - Actions & Context Registration
 
-    private func activatePage(pageID: UUID, in doc: NoteDocument) {
-        guard let idx = doc.pages.firstIndex(where: { $0.id == pageID }) else { return }
-        if canvasController.activePageID != pageID {
-            canvasController.activePageID = pageID
-        }
-        if currentPageIndex != idx {
-            DispatchQueue.main.async {
-                currentPageIndex = idx
-            }
-        }
-    }
-
     private func jumpToPage(_ index: Int, in doc: NoteDocument) {
         let clamped = min(max(index, 0), max(doc.pages.count - 1, 0))
         canvasController.saveNow()
-        currentPageIndex = clamped
-        if clamped < doc.pages.count {
-            let pageID = doc.pages[clamped].id
-            canvasController.activePageID = pageID
-            scrollTargetPageID = pageID
-        }
+        canvasController.scrollToPage(clamped, animated: true)
     }
 
     private func startInPlaceTranslation(for doc: NoteDocument, page: NotebookPage) {
@@ -894,6 +756,7 @@ struct NotebookEditorView: View {
 
             if let positioned, !positioned.blocks.isEmpty {
                 withAnimation(.easeInOut(duration: 0.18)) {
+                    showInPlaceTranslation = true
                     inPlaceTranslationData = positioned
                     inPlaceTranslationPageID = page.id
                 }
@@ -904,9 +767,11 @@ struct NotebookEditorView: View {
     }
 
     private func clearInPlaceTranslation() {
+        canvasController.clearInPlaceTranslation()
         withAnimation(.easeInOut(duration: 0.16)) {
             inPlaceTranslationPageID = nil
             inPlaceTranslationData = nil
+            showInPlaceTranslation = true
         }
     }
 
@@ -980,11 +845,9 @@ struct NotebookEditorView: View {
     private func addNewPage(after index: Int, scrollToNew: Bool = false) {
         canvasController.saveNow()
         if let created = store.addPage(to: documentID, after: index) {
-            currentPageIndex = index + 1
-            canvasController.activePageID = created.id
             if scrollToNew {
                 DispatchQueue.main.asyncAfter(deadline: .now() + 0.08) {
-                    scrollTargetPageID = created.id
+                    canvasController.scrollToPage(id: created.id, animated: true)
                 }
             }
         }
@@ -993,10 +856,8 @@ struct NotebookEditorView: View {
     private func duplicatePage(_ page: NotebookPage, at index: Int, in doc: NoteDocument) {
         canvasController.saveNow()
         if let copy = store.duplicatePage(pageID: page.id, in: doc.id) {
-            currentPageIndex = index + 1
-            canvasController.activePageID = copy.id
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.08) {
-                scrollTargetPageID = copy.id
+                canvasController.scrollToPage(id: copy.id, animated: true)
             }
         }
     }
@@ -1007,12 +868,19 @@ struct NotebookEditorView: View {
             clearInPlaceTranslation()
         }
         if let deletedIndex = doc.pages.firstIndex(where: { $0.id == page.id }) {
+            let currentIdx = canvasController.currentPageIndex
             store.deletePage(pageID: page.id, from: doc.id)
             let newCount = max(doc.pages.count - 1, 1)
-            if currentPageIndex >= newCount {
-                currentPageIndex = newCount - 1
-            } else if deletedIndex < currentPageIndex {
-                currentPageIndex = max(currentPageIndex - 1, 0)
+            let targetIdx: Int
+            if currentIdx >= newCount {
+                targetIdx = newCount - 1
+            } else if deletedIndex < currentIdx {
+                targetIdx = max(currentIdx - 1, 0)
+            } else {
+                targetIdx = currentIdx
+            }
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.06) {
+                canvasController.scrollToPage(targetIdx, animated: false)
             }
         }
     }
