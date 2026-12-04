@@ -60,6 +60,10 @@ final class PDFEditorController {
         containerView?.persistCurrentDrawingNow()
     }
 
+    func insertImages(_ images: [UIImage]) {
+        containerView?.insertImages(images)
+    }
+
     func captureViewportSnapshot() -> UIImage? {
         guard let containerView else { return nil }
         return PageSnapshotRenderer.captureView(containerView)
@@ -212,9 +216,15 @@ final class TiledPDFPageUIView: UIView {
 final class NiraPDFPageContainerView: UIView, PKCanvasViewDelegate {
     let canvasView = PKCanvasView()
     let pdfPageView = TiledPDFPageUIView()
+    let imageLayerController = PageImageLayerController()
+    let shapeSnapCoordinator = DrawHoldShapeCoordinator()
     private let loadingIndicator = UIActivityIndicatorView(style: .large)
 
-    weak var toolPickerManager: WorkspaceToolPickerManager?
+    weak var toolPickerManager: WorkspaceToolPickerManager? {
+        didSet {
+            shapeSnapCoordinator.updateToolPickerManager(toolPickerManager)
+        }
+    }
     weak var controller: PDFEditorController?
     weak var store: LibraryStore?
     var paneSlot: EditorPaneSlot = .primary
@@ -288,6 +298,12 @@ final class NiraPDFPageContainerView: UIView, PKCanvasViewDelegate {
 
         canvasView.insertSubview(pdfPageView, at: 0)
 
+        // Interactive placed/scanned images layer (between PDF vector background and PencilKit ink)
+        imageLayerController.attach(to: self, canvasView: canvasView, above: pdfPageView)
+
+        // Draw & Hold automatic shape snap (Line, Circle/Ellipse, Rectangle/Square, Triangle)
+        shapeSnapCoordinator.attach(to: canvasView, toolPickerManager: toolPickerManager)
+
         loadingIndicator.translatesAutoresizingMaskIntoConstraints = false
         loadingIndicator.hidesWhenStopped = true
         addSubview(loadingIndicator)
@@ -322,6 +338,7 @@ final class NiraPDFPageContainerView: UIView, PKCanvasViewDelegate {
             updateZoomLimitsForViewport()
             syncPDFBackgroundTransform(force: false)
             updateContentInsets()
+            imageLayerController.syncLayout()
         }
     }
 
@@ -330,10 +347,16 @@ final class NiraPDFPageContainerView: UIView, PKCanvasViewDelegate {
         loadDocumentTask = nil
         loadPageTask?.cancel()
         loadPageTask = nil
+        imageLayerController.cancelPendingWork()
+        shapeSnapCoordinator.clearPendingSnap()
     }
 
     func requestFocus() {
         toolPickerManager?.focus(canvas: canvasView, in: paneSlot)
+    }
+
+    func insertImages(_ images: [UIImage]) {
+        imageLayerController.insertImages(images)
     }
 
     func setPencilOnly(_ pencilOnly: Bool) {
@@ -394,6 +417,7 @@ final class NiraPDFPageContainerView: UIView, PKCanvasViewDelegate {
         // Save outgoing page before switching
         persistCurrentDrawingNow()
         loadPageTask?.cancel()
+        shapeSnapCoordinator.clearPendingSnap()
 
         loadedPageIndex = pageIndex
         hasUnsavedChanges = false
@@ -436,6 +460,16 @@ final class NiraPDFPageContainerView: UIView, PKCanvasViewDelegate {
             updateContentInsets()
         }
 
+        if let store {
+            imageLayerController.loadPage(
+                documentID: documentID,
+                metadataURL: store.pdfImagesMetadataURL(documentID: documentID, pageIndex: pageIndex),
+                imagesDirectoryURL: store.imagesDirectoryURL(for: documentID),
+                pageCanvasSize: canvasSize,
+                store: store
+            )
+        }
+
         controller?.refreshUndoState()
 
         // Load saved PencilKit annotation off the Main Thread so switching pages is instantaneous
@@ -456,7 +490,7 @@ final class NiraPDFPageContainerView: UIView, PKCanvasViewDelegate {
                 return
             }
 
-            // If user already started drawing before disk read returned, merge or skip overwriting
+            // If user already started drawing before disk read returned, skip overwriting
             guard !self.hasUnsavedChanges else { return }
 
             self.isLoadingPage = true
@@ -508,6 +542,7 @@ final class NiraPDFPageContainerView: UIView, PKCanvasViewDelegate {
 
         syncPDFBackgroundTransform(force: true)
         updateContentInsets()
+        imageLayerController.syncLayout()
     }
 
     private func updateZoomLimitsForViewport() {
@@ -531,6 +566,7 @@ final class NiraPDFPageContainerView: UIView, PKCanvasViewDelegate {
         if canvasView.subviews.first !== pdfPageView {
             canvasView.sendSubviewToBack(pdfPageView)
         }
+        imageLayerController.ensureLayerOrder()
     }
 
     private func syncPDFBackgroundTransform(force: Bool) {
@@ -603,23 +639,36 @@ final class NiraPDFPageContainerView: UIView, PKCanvasViewDelegate {
 
     func canvasViewDidBeginUsingTool(_ canvasView: PKCanvasView) {
         requestFocus()
+        imageLayerController.deselect()
     }
 
     func canvasViewDrawingDidChange(_ canvasView: PKCanvasView) {
         guard !isLoadingPage, !isUpdatingFromCanvas else { return }
+
+        // If user held tip steady for ~0.45s, replace raw stroke with snapped geometric PKStroke
+        isUpdatingFromCanvas = true
+        _ = shapeSnapCoordinator.applyPendingSnapIfNeeded(on: canvasView)
+        isUpdatingFromCanvas = false
+
         hasUnsavedChanges = true
         controller?.refreshUndoState()
         scheduleDebouncedSave()
     }
 
+    func scrollViewDidScroll(_ scrollView: UIScrollView) {
+        imageLayerController.syncLayout()
+    }
+
     func scrollViewDidZoom(_ scrollView: UIScrollView) {
         syncPDFBackgroundTransform(force: false)
         updateContentInsets()
+        imageLayerController.syncLayout()
     }
 
     func scrollViewDidEndZooming(_ scrollView: UIScrollView, with view: UIView?, atScale scale: CGFloat) {
         syncPDFBackgroundTransform(force: false)
         updateContentInsets()
+        imageLayerController.syncLayout()
     }
 }
 
@@ -648,6 +697,9 @@ struct PDFAnnotationCanvasView: UIViewRepresentable {
             undo: { [weak controller] in controller?.undo() },
             redo: { [weak controller] in controller?.redo() }
         )
+        toolPickerManager.registerInsertImagesHandler(for: paneSlot) { [weak controller] images in
+            controller?.insertImages(images)
+        }
 
         container.loadDocument(
             documentID: documentID,
@@ -670,6 +722,9 @@ struct PDFAnnotationCanvasView: UIViewRepresentable {
             undo: { [weak controller] in controller?.undo() },
             redo: { [weak controller] in controller?.redo() }
         )
+        toolPickerManager.registerInsertImagesHandler(for: paneSlot) { [weak controller] images in
+            controller?.insertImages(images)
+        }
 
         // NEVER overwrite active canvasView.drawing on SwiftUI updates unless the document actually changed
         if uiView.loadedDocumentID != documentID {

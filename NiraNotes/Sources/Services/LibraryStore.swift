@@ -2,6 +2,7 @@ import Foundation
 import Observation
 import PDFKit
 import PencilKit
+import UIKit
 
 @MainActor
 @Observable
@@ -178,6 +179,24 @@ final class LibraryStore {
     func pdfAnnotationURL(documentID: UUID, pageIndex: Int) -> URL {
         pdfAnnotationsDirectoryURL(for: documentID)
             .appendingPathComponent("page_\(pageIndex).drawing")
+    }
+
+    func imagesDirectoryURL(for documentID: UUID) -> URL {
+        directoryURL(for: documentID).appendingPathComponent("images", isDirectory: true)
+    }
+
+    func imageFileURL(documentID: UUID, fileName: String) -> URL {
+        imagesDirectoryURL(for: documentID).appendingPathComponent(fileName)
+    }
+
+    func notebookImagesMetadataURL(documentID: UUID, pageID: UUID) -> URL {
+        notebookPagesDirectoryURL(for: documentID)
+            .appendingPathComponent("page_\(pageID.uuidString).images.json")
+    }
+
+    func pdfImagesMetadataURL(documentID: UUID, pageIndex: Int) -> URL {
+        pdfAnnotationsDirectoryURL(for: documentID)
+            .appendingPathComponent("page_\(pageIndex).images.json")
     }
 
     func pdfURL(for document: NoteDocument) -> URL? {
@@ -471,6 +490,14 @@ final class LibraryStore {
         if fileManager.fileExists(atPath: drawingURL.path) {
             try? fileManager.removeItem(at: drawingURL)
         }
+        let imagesMetaURL = notebookImagesMetadataURL(documentID: documentID, pageID: pageID)
+        let pageImages = Self.readPageImages(at: imagesMetaURL)
+        for item in pageImages {
+            deletePageImageAsset(fileName: item.fileName, documentID: documentID)
+        }
+        if fileManager.fileExists(atPath: imagesMetaURL.path) {
+            try? fileManager.removeItem(at: imagesMetaURL)
+        }
         documents[docIndex].updatedAt = Date()
         saveIndex()
     }
@@ -535,6 +562,96 @@ final class LibraryStore {
             }
         } catch {
             errorMessage = "PDF notu kaydedilemedi: \(error.localizedDescription)"
+        }
+    }
+
+    // MARK: - Page Image Attachments Persistence
+
+    nonisolated static func readPageImages(at metadataURL: URL) -> [PageImageAttachment] {
+        guard FileManager.default.fileExists(atPath: metadataURL.path),
+              let data = try? Data(contentsOf: metadataURL),
+              let decoded = try? JSONDecoder().decode([PageImageAttachment].self, from: data) else {
+            return []
+        }
+        return decoded
+    }
+
+    /// Normalizes orientation and saves an inserted/scanned image to disk off the Main Thread.
+    func savePageImageAsset(
+        _ image: UIImage,
+        documentID: UUID
+    ) async -> (fileName: String, pixelSize: CGSize)? {
+        let imagesDir = imagesDirectoryURL(for: documentID)
+        let fileName = "img_\(UUID().uuidString).jpg"
+        let destinationURL = imagesDir.appendingPathComponent(fileName)
+
+        return await Task.detached(priority: .userInitiated) {
+            let fm = FileManager.default
+            do {
+                try fm.createDirectory(at: imagesDir, withIntermediateDirectories: true)
+
+                // Normalize image orientation and cap extreme resolutions (e.g. > 2600px) to keep memory snappy
+                let maxDimension: CGFloat = 2600
+                let rawSize = image.size
+                let scaleFactor: CGFloat
+                if max(rawSize.width, rawSize.height) > maxDimension {
+                    scaleFactor = maxDimension / max(rawSize.width, rawSize.height)
+                } else {
+                    scaleFactor = 1.0
+                }
+                let targetSize = CGSize(
+                    width: max((rawSize.width * scaleFactor).rounded(), 1),
+                    height: max((rawSize.height * scaleFactor).rounded(), 1)
+                )
+
+                let format = UIGraphicsImageRendererFormat()
+                format.scale = 1.0
+                format.opaque = false
+                let renderer = UIGraphicsImageRenderer(size: targetSize, format: format)
+                let normalized = renderer.image { _ in
+                    image.draw(in: CGRect(origin: .zero, size: targetSize))
+                }
+
+                guard let data = normalized.jpegData(compressionQuality: 0.90) ?? normalized.pngData() else {
+                    return nil
+                }
+                try data.write(to: destinationURL, options: [.atomic])
+                return (fileName, targetSize)
+            } catch {
+                return nil
+            }
+        }.value
+    }
+
+    func savePageImagesMetadata(
+        _ attachments: [PageImageAttachment],
+        to metadataURL: URL,
+        documentID: UUID
+    ) {
+        let dir = metadataURL.deletingLastPathComponent()
+        do {
+            try fileManager.createDirectory(at: dir, withIntermediateDirectories: true)
+            if attachments.isEmpty {
+                if fileManager.fileExists(atPath: metadataURL.path) {
+                    try fileManager.removeItem(at: metadataURL)
+                }
+            } else {
+                let data = try encoder.encode(attachments)
+                try data.write(to: metadataURL, options: [.atomic])
+            }
+            if let docIndex = documents.firstIndex(where: { $0.id == documentID }) {
+                documents[docIndex].updatedAt = Date()
+                saveIndex()
+            }
+        } catch {
+            errorMessage = "Sayfa görselleri kaydedilemedi: \(error.localizedDescription)"
+        }
+    }
+
+    func deletePageImageAsset(fileName: String, documentID: UUID) {
+        let url = imageFileURL(documentID: documentID, fileName: fileName)
+        if fileManager.fileExists(atPath: url.path) {
+            try? fileManager.removeItem(at: url)
         }
     }
 }

@@ -224,6 +224,8 @@ final class WorkspaceToolPickerManager {
     @ObservationIgnored private weak var focusedCanvas: PKCanvasView?
     @ObservationIgnored private var paneUndoHandlers: [EditorPaneSlot: () -> Void] = [:]
     @ObservationIgnored private var paneRedoHandlers: [EditorPaneSlot: () -> Void] = [:]
+    @ObservationIgnored private var paneInsertImageHandlers: [EditorPaneSlot: ([UIImage]) -> Void] = [:]
+    @ObservationIgnored var onRequestInsertMedia: ((MediaInsertSource) -> Void)?
 
     var currentWidth: CGFloat {
         if selectedTool == .eraser {
@@ -389,6 +391,24 @@ final class WorkspaceToolPickerManager {
     ) {
         paneUndoHandlers[pane] = undo
         paneRedoHandlers[pane] = redo
+    }
+
+    func registerInsertImagesHandler(
+        for pane: EditorPaneSlot,
+        handler: @escaping ([UIImage]) -> Void
+    ) {
+        paneInsertImageHandlers[pane] = handler
+    }
+
+    func requestInsertMedia(_ source: MediaInsertSource) {
+        onRequestInsertMedia?(source)
+    }
+
+    func insertImagesIntoActivePane(_ images: [UIImage]) {
+        guard !images.isEmpty else { return }
+        if let handler = paneInsertImageHandlers[activePane] ?? paneInsertImageHandlers[.primary] {
+            handler(images)
+        }
     }
 
     func updateUndoState(for pane: EditorPaneSlot, canUndo: Bool, canRedo: Bool) {

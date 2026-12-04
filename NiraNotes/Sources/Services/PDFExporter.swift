@@ -32,9 +32,13 @@ enum PDFExporter {
                 throw PDFExportError.emptyDocument
             }
 
-            let pageURLs: [URL] = document.pages.map { page in
-                store.notebookDrawingURL(documentID: document.id, pageID: page.id)
+            let pageItems: [(drawingURL: URL, imagesMetadataURL: URL)] = document.pages.map { page in
+                (
+                    drawingURL: store.notebookDrawingURL(documentID: document.id, pageID: page.id),
+                    imagesMetadataURL: store.notebookImagesMetadataURL(documentID: document.id, pageID: page.id)
+                )
             }
+            let imagesDir = store.imagesDirectoryURL(for: document.id)
             let title = document.title
             let paperColor = document.paperColor
             let paperTemplate = document.paperTemplate
@@ -46,7 +50,8 @@ enum PDFExporter {
                     paperColor: paperColor,
                     paperTemplate: paperTemplate,
                     orientation: orientation,
-                    pageDrawingURLs: pageURLs,
+                    pageItems: pageItems,
+                    imagesDirectoryURL: imagesDir,
                     outputURL: outputURL
                 )
             }.value
@@ -63,12 +68,14 @@ enum PDFExporter {
             let documentID = document.id
             let annotationsDir = store.directoryURL(for: documentID)
                 .appendingPathComponent("annotations", isDirectory: true)
+            let imagesDir = store.imagesDirectoryURL(for: documentID)
 
             try await Task.detached(priority: .userInitiated) {
                 try renderAnnotatedPDF(
                     title: title,
                     sourcePDFURL: sourcePDFURL,
                     annotationsDirectoryURL: annotationsDir,
+                    imagesDirectoryURL: imagesDir,
                     outputURL: outputURL
                 )
             }.value
@@ -84,7 +91,8 @@ enum PDFExporter {
         paperColor: PaperColor,
         paperTemplate: PaperTemplate,
         orientation: PageOrientation,
-        pageDrawingURLs: [URL],
+        pageItems: [(drawingURL: URL, imagesMetadataURL: URL)],
+        imagesDirectoryURL: URL,
         outputURL: URL
     ) throws {
         let pageSize = orientation.pageSize
@@ -94,7 +102,7 @@ enum PDFExporter {
         let inkTraits = UITraitCollection(userInterfaceStyle: .light)
 
         try renderer.writePDF(to: outputURL) { context in
-            for drawingURL in pageDrawingURLs {
+            for item in pageItems {
                 autoreleasepool {
                     context.beginPage(withBounds: pageBounds, pageInfo: [:])
 
@@ -107,8 +115,17 @@ enum PDFExporter {
                         template: paperTemplate
                     )
 
-                    // 2. High-resolution PencilKit ink strokes matching paper light/dark appearance
-                    if let data = try? Data(contentsOf: drawingURL),
+                    // 2. Placed & scanned page images (below PencilKit ink so annotations stay visible on top)
+                    PageImageRenderer.drawAttachments(
+                        metadataURL: item.imagesMetadataURL,
+                        imagesDirectoryURL: imagesDirectoryURL,
+                        in: context.cgContext,
+                        canvasSize: pageSize,
+                        targetRect: pageBounds
+                    )
+
+                    // 3. High-resolution PencilKit ink strokes matching paper light appearance
+                    if let data = try? Data(contentsOf: item.drawingURL),
                        let drawing = try? PKDrawing(data: data),
                        !drawing.strokes.isEmpty {
                         var inkImage: UIImage?
@@ -128,6 +145,7 @@ enum PDFExporter {
         title: String,
         sourcePDFURL: URL,
         annotationsDirectoryURL: URL,
+        imagesDirectoryURL: URL,
         outputURL: URL
     ) throws {
         guard let pdfDocument = PDFDocument(url: sourcePDFURL) else {
@@ -166,16 +184,26 @@ enum PDFExporter {
                     page.draw(with: .cropBox, to: cgContext)
                     cgContext.restoreGState()
 
-                    // 2. Overlay PencilKit annotation strokes mapped 1:1 from canonical canvas size onto the PDF page
+                    let canonicalSize = PDFPageGeometry.canonicalCanvasSize(for: page)
+
+                    // 2. Placed & scanned images mapped 1:1 from canonical canvas size onto the PDF page
+                    let imagesMetadataURL = annotationsDirectoryURL
+                        .appendingPathComponent("page_\(pageIndex).images.json")
+                    PageImageRenderer.drawAttachments(
+                        metadataURL: imagesMetadataURL,
+                        imagesDirectoryURL: imagesDirectoryURL,
+                        in: cgContext,
+                        canvasSize: canonicalSize,
+                        targetRect: pageRect
+                    )
+
+                    // 3. Overlay PencilKit annotation strokes mapped 1:1 from canonical canvas size onto the PDF page
                     let drawingURL = annotationsDirectoryURL
                         .appendingPathComponent("page_\(pageIndex).drawing")
                     if let data = try? Data(contentsOf: drawingURL),
                        let drawing = try? PKDrawing(data: data),
                        !drawing.strokes.isEmpty {
-                        let canonicalRect = CGRect(
-                            origin: .zero,
-                            size: PDFPageGeometry.canonicalCanvasSize(for: page)
-                        )
+                        let canonicalRect = CGRect(origin: .zero, size: canonicalSize)
                         var inkImage: UIImage?
                         lightTraits.performAsCurrent {
                             inkImage = drawing.image(from: canonicalRect, scale: 3.0)

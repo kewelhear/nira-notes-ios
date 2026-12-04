@@ -13,6 +13,8 @@ enum PageSnapshotRenderer {
         scale: CGFloat = 2.0
     ) async -> UIImage? {
         let drawingURL = store.notebookDrawingURL(documentID: document.id, pageID: pageID)
+        let imagesMetadataURL = store.notebookImagesMetadataURL(documentID: document.id, pageID: pageID)
+        let imagesDirectoryURL = store.imagesDirectoryURL(for: document.id)
         let pageSize = document.pageOrientation.pageSize
         let paperColor = document.paperColor
         let paperTemplate = document.paperTemplate
@@ -35,6 +37,14 @@ enum PageSnapshotRenderer {
                     template: paperTemplate
                 )
 
+                PageImageRenderer.drawAttachments(
+                    metadataURL: imagesMetadataURL,
+                    imagesDirectoryURL: imagesDirectoryURL,
+                    in: context.cgContext,
+                    canvasSize: pageSize,
+                    targetRect: pageRect
+                )
+
                 if let data = try? Data(contentsOf: drawingURL),
                    let drawing = try? PKDrawing(data: data),
                    !drawing.strokes.isEmpty {
@@ -48,7 +58,7 @@ enum PageSnapshotRenderer {
         }.value
     }
 
-    /// Renders a single PDF page (lossless vector PDFPage + synchronized PencilKit overlay strokes) as a crisp high-resolution UIImage.
+    /// Renders a single PDF page (lossless vector PDFPage + placed images + synchronized PencilKit overlay strokes) as a crisp high-resolution UIImage.
     @MainActor
     static func renderPDFPage(
         document: NoteDocument,
@@ -58,6 +68,8 @@ enum PageSnapshotRenderer {
     ) async -> UIImage? {
         guard let sourcePDFURL = store.pdfURL(for: document) else { return nil }
         let drawingURL = store.pdfAnnotationURL(documentID: document.id, pageIndex: pageIndex)
+        let imagesMetadataURL = store.pdfImagesMetadataURL(documentID: document.id, pageIndex: pageIndex)
+        let imagesDirectoryURL = store.imagesDirectoryURL(for: document.id)
 
         return await Task.detached(priority: .userInitiated) {
             guard let pdfDocument = PDFDocument(url: sourcePDFURL),
@@ -93,13 +105,20 @@ enum PageSnapshotRenderer {
                 page.draw(with: .cropBox, to: cgContext)
                 cgContext.restoreGState()
 
+                let canonicalSize = PDFPageGeometry.canonicalCanvasSize(for: page)
+
+                PageImageRenderer.drawAttachments(
+                    metadataURL: imagesMetadataURL,
+                    imagesDirectoryURL: imagesDirectoryURL,
+                    in: cgContext,
+                    canvasSize: canonicalSize,
+                    targetRect: pageRect
+                )
+
                 if let data = try? Data(contentsOf: drawingURL),
                    let drawing = try? PKDrawing(data: data),
                    !drawing.strokes.isEmpty {
-                    let canonicalRect = CGRect(
-                        origin: .zero,
-                        size: PDFPageGeometry.canonicalCanvasSize(for: page)
-                    )
+                    let canonicalRect = CGRect(origin: .zero, size: canonicalSize)
                     var inkImage: UIImage?
                     lightTraits.performAsCurrent {
                         inkImage = drawing.image(from: canonicalRect, scale: scale)

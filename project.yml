@@ -28,6 +28,8 @@ targets:
       - sdk: Translation.framework
       - sdk: WebKit.framework
       - sdk: Vision.framework
+      - sdk: VisionKit.framework
+      - sdk: PhotosUI.framework
       - sdk: NaturalLanguage.framework
     settings:
       base:

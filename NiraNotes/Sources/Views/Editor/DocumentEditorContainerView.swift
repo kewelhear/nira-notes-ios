@@ -1,15 +1,21 @@
 import SwiftUI
 import Translation
 import UIKit
+import UniformTypeIdentifiers
+import VisionKit
 
 private enum EditorModalSheet: Identifiable {
     case switchPane(EditorPaneSlot)
     case settings
+    case photoLibrary
+    case documentScanner
 
     var id: String {
         switch self {
         case .switchPane(let slot): return "switchPane-\(slot.rawValue)"
         case .settings: return "settings"
+        case .photoLibrary: return "photoLibrary"
+        case .documentScanner: return "documentScanner"
         }
     }
 }
@@ -48,6 +54,7 @@ struct DocumentEditorContainerView: View {
     @State private var splitRatio: CGFloat = 0.50
     @State private var dragStartRatio: CGFloat?
     @State private var activeModalSheet: EditorModalSheet?
+    @State private var showImageFileImporter: Bool = false
     @State private var toolPickerManager = WorkspaceToolPickerManager()
 
     // Gemini AI Drawer (Gemini Web + API Assistant)
@@ -210,9 +217,45 @@ struct DocumentEditorContainerView: View {
 
             case .settings:
                 SettingsView(aiSettings: aiSettings)
+
+            case .photoLibrary:
+                PhotosLibraryPickerView(
+                    selectionLimit: 10,
+                    onImagesPicked: { images in
+                        activeModalSheet = nil
+                        toolPickerManager.insertImagesIntoActivePane(images)
+                    },
+                    onCancel: {
+                        activeModalSheet = nil
+                    }
+                )
+                .ignoresSafeArea()
+
+            case .documentScanner:
+                DocumentCameraScannerView(
+                    onPagesScanned: { scannedImages in
+                        activeModalSheet = nil
+                        toolPickerManager.insertImagesIntoActivePane(scannedImages)
+                    },
+                    onCancel: {
+                        activeModalSheet = nil
+                    },
+                    onError: { message in
+                        activeModalSheet = nil
+                        translationNoticeMessage = "Belge tarama başlatılamadı: \(message)"
+                    }
+                )
+                .ignoresSafeArea()
             }
         }
-        .alert("Çeviri Bilgisi", isPresented: Binding(
+        .fileImporter(
+            isPresented: $showImageFileImporter,
+            allowedContentTypes: [.png, .jpeg, .heic, .image],
+            allowsMultipleSelection: true
+        ) { result in
+            handleImportedImageFiles(result)
+        }
+        .alert("Bilgi", isPresented: Binding(
             get: { translationNoticeMessage != nil },
             set: { if !$0 { translationNoticeMessage = nil } }
         )) {
@@ -222,7 +265,13 @@ struct DocumentEditorContainerView: View {
         } message: {
             Text(translationNoticeMessage ?? "")
         }
+        .onAppear {
+            toolPickerManager.onRequestInsertMedia = { source in
+                handleInsertMediaRequest(source)
+            }
+        }
         .onDisappear {
+            toolPickerManager.onRequestInsertMedia = nil
             toolPickerManager.hideAll()
         }
     }
@@ -675,6 +724,59 @@ struct DocumentEditorContainerView: View {
             } else {
                 translationNoticeMessage = "Bu sayfada çevrilecek okunabilir metin bulunamadı."
             }
+        }
+    }
+
+    // MARK: - Media Insertion (Photos / Files / VisionKit Scanner)
+
+    private func handleInsertMediaRequest(_ source: MediaInsertSource) {
+        switch source {
+        case .photos:
+            activeModalSheet = .photoLibrary
+
+        case .files:
+            showImageFileImporter = true
+
+        case .documentScanner:
+            if VNDocumentCameraViewController.isSupported {
+                activeModalSheet = .documentScanner
+            } else {
+                translationNoticeMessage = "Bu cihazda belge tarama kamerası desteklenmiyor."
+            }
+        }
+    }
+
+    private func handleImportedImageFiles(_ result: Result<[URL], Error>) {
+        switch result {
+        case .success(let urls):
+            guard !urls.isEmpty else { return }
+            Task {
+                let loadedImages: [UIImage] = await Task.detached(priority: .userInitiated) {
+                    var images: [UIImage] = []
+                    for url in urls {
+                        let needsAccess = url.startAccessingSecurityScopedResource()
+                        defer {
+                            if needsAccess {
+                                url.stopAccessingSecurityScopedResource()
+                            }
+                        }
+                        if let data = try? Data(contentsOf: url),
+                           let img = UIImage(data: data) {
+                            images.append(img)
+                        }
+                    }
+                    return images
+                }.value
+
+                if loadedImages.isEmpty {
+                    translationNoticeMessage = "Seçilen dosyalardan geçerli bir görsel okunamadı."
+                } else {
+                    toolPickerManager.insertImagesIntoActivePane(loadedImages)
+                }
+            }
+
+        case .failure(let error):
+            translationNoticeMessage = "Görsel seçilemedi: \(error.localizedDescription)"
         }
     }
 }

@@ -96,6 +96,7 @@ struct NotebookEditorView: View {
 
                 ZStack {
                     NotebookCanvasView(
+                        documentID: doc.id,
                         pageID: currentPage.id,
                         drawingURL: store.notebookDrawingURL(documentID: doc.id, pageID: currentPage.id),
                         paperColor: doc.paperColor,
@@ -104,6 +105,7 @@ struct NotebookEditorView: View {
                         pencilOnlyMode: store.pencilOnlyMode,
                         paneSlot: paneSlot,
                         toolPickerManager: toolPickerManager,
+                        store: store,
                         controller: canvasController,
                         saveDrawing: { pageID, drawing in
                             store.saveNotebookDrawing(drawing, documentID: doc.id, pageID: pageID)

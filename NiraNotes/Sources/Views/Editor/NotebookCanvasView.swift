@@ -45,6 +45,10 @@ final class NotebookCanvasController {
         containerView?.persistCurrentDrawingNow()
     }
 
+    func insertImages(_ images: [UIImage]) {
+        containerView?.insertImages(images)
+    }
+
     func captureViewportSnapshot() -> UIImage? {
         guard let containerView else { return nil }
         return PageSnapshotRenderer.captureView(containerView)
@@ -78,14 +82,23 @@ final class NotebookCanvasController {
 final class NiraNotebookContainerView: UIView, PKCanvasViewDelegate {
     let canvasView = PKCanvasView()
     let paperView = PaperTemplateUIView()
+    let imageLayerController = PageImageLayerController()
+    let shapeSnapCoordinator = DrawHoldShapeCoordinator()
 
-    weak var toolPickerManager: WorkspaceToolPickerManager?
+    weak var toolPickerManager: WorkspaceToolPickerManager? {
+        didSet {
+            shapeSnapCoordinator.updateToolPickerManager(toolPickerManager)
+        }
+    }
+    weak var store: LibraryStore?
+    var documentID: UUID?
     var paneSlot: EditorPaneSlot = .primary
 
     var pageSize: CGSize = PageOrientation.portrait.pageSize {
         didSet {
             if abs(oldValue.width - pageSize.width) > 0.5 || abs(oldValue.height - pageSize.height) > 0.5 {
                 paperView.pageSize = pageSize
+                imageLayerController.updatePageCanvasSize(pageSize)
                 configureCanvasSize()
             }
         }
@@ -176,6 +189,12 @@ final class NiraNotebookContainerView: UIView, PKCanvasViewDelegate {
         paperView.paperTemplate = paperTemplate
         canvasView.insertSubview(paperView, at: 0)
 
+        // Interactive placed/scanned images layer (between paper background and PencilKit ink)
+        imageLayerController.attach(to: self, canvasView: canvasView, above: paperView)
+
+        // Draw & Hold automatic shape snap (Line, Circle/Ellipse, Rectangle/Square, Triangle)
+        shapeSnapCoordinator.attach(to: canvasView, toolPickerManager: toolPickerManager)
+
         configureCanvasSize()
     }
 
@@ -203,16 +222,23 @@ final class NiraNotebookContainerView: UIView, PKCanvasViewDelegate {
             lastBoundsSize = bounds.size
             syncPaperViewLayout()
             updateContentInsets()
+            imageLayerController.syncLayout()
         }
     }
 
     func cancelPendingWork() {
         loadPageTask?.cancel()
         loadPageTask = nil
+        imageLayerController.cancelPendingWork()
+        shapeSnapCoordinator.clearPendingSnap()
     }
 
     func requestFocus() {
         toolPickerManager?.focus(canvas: canvasView, in: paneSlot)
+    }
+
+    func insertImages(_ images: [UIImage]) {
+        imageLayerController.insertImages(images)
     }
 
     func loadPage(pageID: UUID, drawingURL: URL) {
@@ -220,6 +246,7 @@ final class NiraNotebookContainerView: UIView, PKCanvasViewDelegate {
 
         persistCurrentDrawingNow()
         loadPageTask?.cancel()
+        shapeSnapCoordinator.clearPendingSnap()
 
         currentPageID = pageID
         hasUnsavedChanges = false
@@ -234,6 +261,16 @@ final class NiraNotebookContainerView: UIView, PKCanvasViewDelegate {
         ensurePaperAtBack()
         syncPaperViewLayout()
         onUndoStateChanged?()
+
+        if let documentID, let store {
+            imageLayerController.loadPage(
+                documentID: documentID,
+                metadataURL: store.notebookImagesMetadataURL(documentID: documentID, pageID: pageID),
+                imagesDirectoryURL: store.imagesDirectoryURL(for: documentID),
+                pageCanvasSize: pageSize,
+                store: store
+            )
+        }
 
         // Read saved PencilKit drawing off the Main Thread so opening/turning pages never stalls UI
         loadPageTask = Task { [weak self] in
@@ -306,6 +343,7 @@ final class NiraNotebookContainerView: UIView, PKCanvasViewDelegate {
         }
         syncPaperViewLayout()
         updateContentInsets()
+        imageLayerController.syncLayout()
     }
 
     private func configureCanvasSize() {
@@ -319,12 +357,14 @@ final class NiraNotebookContainerView: UIView, PKCanvasViewDelegate {
         }
         syncPaperViewLayout()
         updateContentInsets()
+        imageLayerController.syncLayout()
     }
 
     private func ensurePaperAtBack() {
         if canvasView.subviews.first !== paperView {
             canvasView.sendSubviewToBack(paperView)
         }
+        imageLayerController.ensureLayerOrder()
     }
 
     private func syncPaperViewLayout() {
@@ -369,28 +409,42 @@ final class NiraNotebookContainerView: UIView, PKCanvasViewDelegate {
 
     func canvasViewDidBeginUsingTool(_ canvasView: PKCanvasView) {
         requestFocus()
+        imageLayerController.deselect()
     }
 
     func canvasViewDrawingDidChange(_ canvasView: PKCanvasView) {
         guard !isLoadingDrawing, !isUpdatingFromCanvas else { return }
+
+        // If user held tip steady for ~0.45s, replace raw stroke with snapped geometric PKStroke
+        isUpdatingFromCanvas = true
+        _ = shapeSnapCoordinator.applyPendingSnapIfNeeded(on: canvasView)
+        isUpdatingFromCanvas = false
+
         hasUnsavedChanges = true
         onUndoStateChanged?()
         scheduleDebouncedSave()
     }
 
+    func scrollViewDidScroll(_ scrollView: UIScrollView) {
+        imageLayerController.syncLayout()
+    }
+
     func scrollViewDidZoom(_ scrollView: UIScrollView) {
         syncPaperViewLayout()
         updateContentInsets()
+        imageLayerController.syncLayout()
     }
 
     func scrollViewDidEndZooming(_ scrollView: UIScrollView, with view: UIView?, atScale scale: CGFloat) {
         syncPaperViewLayout()
         paperView.setNeedsDisplay()
         updateContentInsets()
+        imageLayerController.syncLayout()
     }
 }
 
 struct NotebookCanvasView: UIViewRepresentable {
+    let documentID: UUID
     let pageID: UUID
     let drawingURL: URL
     let paperColor: PaperColor
@@ -399,11 +453,14 @@ struct NotebookCanvasView: UIViewRepresentable {
     let pencilOnlyMode: Bool
     let paneSlot: EditorPaneSlot
     let toolPickerManager: WorkspaceToolPickerManager
+    let store: LibraryStore
     let controller: NotebookCanvasController
     let saveDrawing: (UUID, PKDrawing) -> Void
 
     func makeUIView(context: Context) -> NiraNotebookContainerView {
         let container = NiraNotebookContainerView()
+        container.documentID = documentID
+        container.store = store
         container.paneSlot = paneSlot
         container.toolPickerManager = toolPickerManager
         container.pageSize = orientation.pageSize
@@ -425,12 +482,17 @@ struct NotebookCanvasView: UIViewRepresentable {
             undo: { [weak controller] in controller?.undo() },
             redo: { [weak controller] in controller?.redo() }
         )
+        toolPickerManager.registerInsertImagesHandler(for: paneSlot) { [weak controller] images in
+            controller?.insertImages(images)
+        }
         container.loadPage(pageID: pageID, drawingURL: drawingURL)
         return container
     }
 
     func updateUIView(_ uiView: NiraNotebookContainerView, context: Context) {
         controller.containerView = uiView
+        uiView.documentID = documentID
+        uiView.store = store
         uiView.paneSlot = paneSlot
         uiView.toolPickerManager = toolPickerManager
         uiView.pageSize = orientation.pageSize
@@ -450,6 +512,9 @@ struct NotebookCanvasView: UIViewRepresentable {
             undo: { [weak controller] in controller?.undo() },
             redo: { [weak controller] in controller?.redo() }
         )
+        toolPickerManager.registerInsertImagesHandler(for: paneSlot) { [weak controller] images in
+            controller?.insertImages(images)
+        }
 
         // Never overwrite canvasView.drawing unless the page actually changed
         if uiView.currentPageID != pageID {

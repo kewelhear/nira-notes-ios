@@ -90,6 +90,45 @@ struct CustomDrawingToolbarView: View {
 
                 toolbarDivider
 
+                // MARK: - Insert Media (Photos / Files / Document Scanner)
+                Menu {
+                    Button {
+                        manager.requestInsertMedia(.photos)
+                    } label: {
+                        Label("Fotoğraflardan Seç", systemImage: "photo.on.rectangle")
+                    }
+
+                    Button {
+                        manager.requestInsertMedia(.files)
+                    } label: {
+                        Label("Dosyalardan Seç", systemImage: "folder")
+                    }
+
+                    Button {
+                        manager.requestInsertMedia(.documentScanner)
+                    } label: {
+                        Label("Belge Tara (Kamera)", systemImage: "doc.viewfinder")
+                    }
+                } label: {
+                    HStack(spacing: 5) {
+                        Image(systemName: "photo.badge.plus")
+                            .font(.system(size: 14, weight: .semibold))
+                        Text("Ekle")
+                            .font(.caption.weight(.semibold))
+                    }
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 7)
+                    .background(
+                        Capsule()
+                            .fill(Color.accentColor.opacity(0.14))
+                    )
+                    .foregroundStyle(Color.accentColor)
+                }
+                .buttonStyle(.plain)
+                .help("Görsel Ekle veya Belge Tara")
+
+                toolbarDivider
+
                 // MARK: - Undo / Redo
                 HStack(spacing: 4) {
                     Button {
