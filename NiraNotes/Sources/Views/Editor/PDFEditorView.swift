@@ -585,6 +585,15 @@ struct PDFEditorView: View {
             captureViewport: { [controller] in
                 controller.saveAll()
                 return controller.captureViewportSnapshot()
+            },
+            extractPageText: { [store, controller] in
+                controller.saveAll()
+                guard let freshDoc = store.document(for: doc.id) else { return nil }
+                return await LocalTextExtractor.extractFromPDFPage(
+                    document: freshDoc,
+                    pageIndex: controller.currentPageIndex,
+                    store: store
+                )
             }
         )
         onRegisterPaneContext(paneSlot, context)

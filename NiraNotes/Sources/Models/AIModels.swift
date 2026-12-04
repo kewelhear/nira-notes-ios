@@ -30,6 +30,23 @@ enum TranslationLanguage: String, Codable, CaseIterable, Identifiable, Hashable,
 
     var displayName: String { rawValue }
 
+    var languageCode: String {
+        switch self {
+        case .turkish: return "tr"
+        case .english: return "en"
+        case .german: return "de"
+        case .french: return "fr"
+        case .spanish: return "es"
+        case .italian: return "it"
+        case .russian: return "ru"
+        case .arabic: return "ar"
+        }
+    }
+
+    var localeLanguage: Locale.Language {
+        Locale.Language(identifier: languageCode)
+    }
+
     var promptLanguageName: String {
         switch self {
         case .turkish: return "Turkish (Türkçe)"
@@ -41,6 +58,21 @@ enum TranslationLanguage: String, Codable, CaseIterable, Identifiable, Hashable,
         case .russian: return "Russian"
         case .arabic: return "Arabic"
         }
+    }
+}
+
+enum TextExtractionSource: String, Sendable {
+    case pdfText = "PDF Metni"
+    case visionOCR = "Vision OCR (Cihaz İçi)"
+}
+
+struct ExtractedPageText: Sendable {
+    let paragraphs: [String]
+    let source: TextExtractionSource
+    let detectedLanguageCode: String?
+
+    var fullText: String {
+        paragraphs.joined(separator: "\n\n")
     }
 }
 
@@ -132,7 +164,7 @@ enum AIQuickAction: String, CaseIterable, Identifiable {
     }
 }
 
-/// Live snapshot & metadata provider registered by each open editor pane so AI & Translate work seamlessly in single-pane and Split View modes.
+/// Live snapshot & text extraction provider registered by each open editor pane so AI & On-Device Translation work seamlessly in single-pane and Split View modes.
 @MainActor
 struct EditorPaneContext {
     let documentID: UUID
@@ -141,6 +173,7 @@ struct EditorPaneContext {
     let totalPages: Int
     let renderFullPage: () async -> UIImage?
     let captureViewport: () -> UIImage?
+    let extractPageText: () async -> ExtractedPageText?
 
     var pageLabel: String {
         "\(documentTitle) • Sayfa \(pageNumber)/\(totalPages)"

@@ -630,6 +630,15 @@ struct NotebookEditorView: View {
             captureViewport: { [canvasController] in
                 canvasController.saveNow()
                 return canvasController.captureViewportSnapshot()
+            },
+            extractPageText: { [store, canvasController] in
+                canvasController.saveNow()
+                guard let freshDoc = store.document(for: doc.id) else { return nil }
+                return await LocalTextExtractor.extractFromNotebookPage(
+                    document: freshDoc,
+                    pageID: pageID,
+                    store: store
+                )
             }
         )
         onRegisterPaneContext(paneSlot, context)

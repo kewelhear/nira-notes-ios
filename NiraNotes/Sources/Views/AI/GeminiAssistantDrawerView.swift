@@ -1,11 +1,20 @@
 import SwiftUI
 import UIKit
 
+enum GeminiDrawerTab: String, CaseIterable, Identifiable {
+    case web = "Gemini Web"
+    case api = "API Asistanı"
+
+    var id: String { rawValue }
+}
+
 struct GeminiAssistantDrawerView: View {
     @Bindable var aiSettings: AISettingsStore
     let activePaneContext: EditorPaneContext?
     let onOpenSettings: () -> Void
     let onClose: () -> Void
+
+    @State private var selectedTab: GeminiDrawerTab = .web
 
     @State private var messages: [AIChatMessage] = []
     @State private var inputText: String = ""
@@ -18,43 +27,31 @@ struct GeminiAssistantDrawerView: View {
         VStack(spacing: 0) {
             headerBar
 
+            // Two-tab segmented switcher: "Gemini Web" (default) vs "API Asistanı"
+            Picker("Gemini Modu", selection: $selectedTab) {
+                ForEach(GeminiDrawerTab.allCases) { tab in
+                    Text(tab.rawValue).tag(tab)
+                }
+            }
+            .pickerStyle(.segmented)
+            .padding(.horizontal, 12)
+            .padding(.vertical, 8)
+            .background(.bar)
+
             Divider()
 
-            if !aiSettings.hasAPIKey {
-                missingAPIKeyView
-            } else {
-                contextAndQuickActionsBar
+            // Keep GeminiWebPaneView alive in ZStack so switching tabs preserves the web login & conversation
+            ZStack {
+                GeminiWebPaneView(activePaneContext: activePaneContext)
+                    .opacity(selectedTab == .web ? 1 : 0)
+                    .allowsHitTesting(selectedTab == .web)
 
-                Divider()
-
-                chatScrollArea
-
-                if let errorMessage {
-                    HStack(spacing: 8) {
-                        Image(systemName: "exclamationmark.triangle.fill")
-                            .foregroundStyle(.red)
-                        Text(errorMessage)
-                            .font(.caption)
-                            .foregroundStyle(.red)
-                            .lineLimit(3)
-                        Spacer()
-                        Button {
-                            self.errorMessage = nil
-                        } label: {
-                            Image(systemName: "xmark")
-                                .font(.caption)
-                        }
-                        .buttonStyle(.plain)
-                    }
-                    .padding(.horizontal, 12)
-                    .padding(.vertical, 8)
-                    .background(Color.red.opacity(0.08))
+                if selectedTab == .api {
+                    apiAssistantContent
+                        .transition(.opacity)
                 }
-
-                Divider()
-
-                composerBar
             }
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
         }
         .background(Color(uiColor: .systemBackground))
         .overlay(alignment: .leading) {
@@ -76,22 +73,22 @@ struct GeminiAssistantDrawerView: View {
             VStack(alignment: .leading, spacing: 1) {
                 Text("Gemini AI")
                     .font(.subheadline.weight(.bold))
-                Text(aiSettings.effectiveModelName)
+                Text(selectedTab == .web ? "gemini.google.com" : aiSettings.effectiveModelName)
                     .font(.caption2.monospaced())
-                    .foregroundStyle(.secondary)
+                    .foregroundStyle(Color.secondary)
                     .lineLimit(1)
             }
 
             Spacer()
 
-            if !messages.isEmpty {
+            if selectedTab == .api && !messages.isEmpty {
                 Button {
                     messages.removeAll()
                     errorMessage = nil
                 } label: {
                     Image(systemName: "trash")
                         .font(.subheadline)
-                        .foregroundStyle(.secondary)
+                        .foregroundStyle(Color.secondary)
                 }
                 .buttonStyle(.plain)
                 .help("Sohbeti Temizle")
@@ -102,7 +99,7 @@ struct GeminiAssistantDrawerView: View {
             } label: {
                 Image(systemName: "gearshape")
                     .font(.subheadline)
-                    .foregroundStyle(.secondary)
+                    .foregroundStyle(Color.secondary)
             }
             .buttonStyle(.plain)
             .help("Gemini AI Ayarları")
@@ -112,7 +109,7 @@ struct GeminiAssistantDrawerView: View {
             } label: {
                 Image(systemName: "xmark.circle.fill")
                     .font(.title3)
-                    .foregroundStyle(.secondary)
+                    .foregroundStyle(Color.secondary)
             }
             .buttonStyle(.plain)
             .help("AI Panelini Kapat")
@@ -120,6 +117,49 @@ struct GeminiAssistantDrawerView: View {
         .padding(.horizontal, 14)
         .padding(.vertical, 10)
         .background(.bar)
+    }
+
+    // MARK: - API Assistant Tab
+
+    @ViewBuilder
+    private var apiAssistantContent: some View {
+        VStack(spacing: 0) {
+            if !aiSettings.hasAPIKey {
+                missingAPIKeyView
+            } else {
+                contextAndQuickActionsBar
+
+                Divider()
+
+                chatScrollArea
+
+                if let errorMessage {
+                    HStack(spacing: 8) {
+                        Image(systemName: "exclamationmark.triangle.fill")
+                            .foregroundStyle(Color.red)
+                        Text(errorMessage)
+                            .font(.caption)
+                            .foregroundStyle(Color.red)
+                            .lineLimit(3)
+                        Spacer()
+                        Button {
+                            self.errorMessage = nil
+                        } label: {
+                            Image(systemName: "xmark")
+                                .font(.caption)
+                        }
+                        .buttonStyle(.plain)
+                    }
+                    .padding(.horizontal, 12)
+                    .padding(.vertical, 8)
+                    .background(Color.red.opacity(0.08))
+                }
+
+                Divider()
+
+                composerBar
+            }
+        }
     }
 
     // MARK: - Page Context Toggle + Quick Actions
@@ -131,14 +171,14 @@ struct GeminiAssistantDrawerView: View {
                     HStack(spacing: 6) {
                         Image(systemName: includeCurrentPage ? "eye.fill" : "eye.slash")
                             .font(.caption)
-                            .foregroundStyle(includeCurrentPage ? Color.accentColor : .secondary)
+                            .foregroundStyle(includeCurrentPage ? Color.accentColor : Color.secondary)
                         VStack(alignment: .leading, spacing: 1) {
                             Text("Mevcut Sayfayı Gönder")
                                 .font(.caption.weight(.semibold))
                             if let context = activePaneContext {
                                 Text(context.pageLabel)
                                     .font(.caption2)
-                                    .foregroundStyle(.secondary)
+                                    .foregroundStyle(Color.secondary)
                                     .lineLimit(1)
                             }
                         }
@@ -199,7 +239,7 @@ struct GeminiAssistantDrawerView: View {
                                     .controlSize(.small)
                                 Text("Gemini sayfayı inceliyor...")
                                     .font(.caption.weight(.medium))
-                                    .foregroundStyle(.secondary)
+                                    .foregroundStyle(Color.secondary)
                             }
                             .padding(12)
                             .background(
@@ -232,12 +272,12 @@ struct GeminiAssistantDrawerView: View {
     private var emptyWelcomeCards: some View {
         VStack(alignment: .leading, spacing: 14) {
             VStack(alignment: .leading, spacing: 6) {
-                Label("Çalışma Asistanınız Hazır", systemImage: "sparkles")
+                Label("API Çalışma Asistanı Hazır", systemImage: "sparkles")
                     .font(.headline)
                     .foregroundStyle(Color.accentColor)
-                Text("Mevcut PDF sayfanızı veya el yazısı defter sayfanızı tek dokunuşla Gemini'ye gönderip özetletebilir, OCR yapabilir ya da soruları adım adım çözdürebilirsiniz.")
+                Text("Mevcut PDF sayfanızı veya el yazısı defter sayfanızı tek dokunuşla Gemini API'ye gönderip özetletebilir, OCR yapabilir ya da soruları adım adım çözdürebilirsiniz.")
                     .font(.caption)
-                    .foregroundStyle(.secondary)
+                    .foregroundStyle(Color.secondary)
             }
             .padding(14)
             .frame(maxWidth: .infinity, alignment: .leading)
@@ -258,7 +298,7 @@ struct GeminiAssistantDrawerView: View {
                                 .frame(width: 26)
                             Text(action.title)
                                 .font(.subheadline.weight(.medium))
-                                .foregroundStyle(.primary)
+                                .foregroundStyle(Color.primary)
                             Spacer()
                             Image(systemName: "arrow.up.right")
                                 .font(.caption)
@@ -296,7 +336,7 @@ struct GeminiAssistantDrawerView: View {
                         if let label = message.attachedPageLabel {
                             Text(label)
                                 .font(.caption2.weight(.medium))
-                                .foregroundStyle(.secondary)
+                                .foregroundStyle(Color.secondary)
                                 .lineLimit(1)
                         }
                     }
@@ -310,7 +350,7 @@ struct GeminiAssistantDrawerView: View {
                         RoundedRectangle(cornerRadius: 14, style: .continuous)
                             .fill(Color.accentColor)
                     )
-                    .foregroundStyle(.white)
+                    .foregroundStyle(Color.white)
             }
             .frame(maxWidth: .infinity, alignment: .trailing)
         } else {
@@ -321,7 +361,7 @@ struct GeminiAssistantDrawerView: View {
                         .foregroundStyle(Color.accentColor)
                     Text("Gemini")
                         .font(.caption.weight(.semibold))
-                        .foregroundStyle(.secondary)
+                        .foregroundStyle(Color.secondary)
                     Spacer()
 
                     Button {
@@ -338,7 +378,7 @@ struct GeminiAssistantDrawerView: View {
                             Text(copiedMessageID == message.id ? "Kopyalandı" : "Kopyala")
                         }
                         .font(.caption2.weight(.semibold))
-                        .foregroundStyle(copiedMessageID == message.id ? .green : .secondary)
+                        .foregroundStyle(copiedMessageID == message.id ? Color.green : Color.secondary)
                         .padding(.horizontal, 8)
                         .padding(.vertical, 4)
                         .background(Capsule().fill(Color(uiColor: .tertiarySystemFill)))
@@ -396,22 +436,32 @@ struct GeminiAssistantDrawerView: View {
             Spacer()
             Image(systemName: "key.fill")
                 .font(.system(size: 40))
-                .foregroundStyle(.orange)
+                .foregroundStyle(Color.orange)
             Text("Gemini API Anahtarı Gerekli")
                 .font(.headline)
-            Text("Gemini AI asistanını ve sayfa analizini kullanabilmek için Google AI Studio'dan aldığınız API anahtarını Ayarlar ekranından girin. Anahtarınız cihazda güvenli iOS Keychain içinde saklanır.")
+            Text("API Asistanı sekmesini kullanmak için Ayarlar ekranından API anahtarınızı girebilirsiniz. API anahtarı olmadan doğrudan \"Gemini Web\" sekmesinden Google hesabınızla devam edebilirsiniz.")
                 .font(.subheadline)
-                .foregroundStyle(.secondary)
+                .foregroundStyle(Color.secondary)
                 .multilineTextAlignment(.center)
                 .padding(.horizontal, 20)
 
-            Button {
-                onOpenSettings()
-            } label: {
-                Label("AI Ayarlarını Aç", systemImage: "gearshape.fill")
-                    .font(.subheadline.weight(.semibold))
+            HStack(spacing: 10) {
+                Button {
+                    selectedTab = .web
+                } label: {
+                    Text("Gemini Web'e Geç")
+                        .font(.subheadline.weight(.medium))
+                }
+                .buttonStyle(.bordered)
+
+                Button {
+                    onOpenSettings()
+                } label: {
+                    Label("AI Ayarlarını Aç", systemImage: "gearshape.fill")
+                        .font(.subheadline.weight(.semibold))
+                }
+                .buttonStyle(.borderedProminent)
             }
-            .buttonStyle(.borderedProminent)
             Spacer()
         }
         .padding(20)

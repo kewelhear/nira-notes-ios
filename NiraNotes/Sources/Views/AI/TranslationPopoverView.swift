@@ -1,62 +1,72 @@
 import SwiftUI
+import Translation
 import UIKit
 
-struct TranslationRequestItem: Identifiable {
+struct FullPageTranslationRequest: Identifiable {
     let id = UUID()
-    let image: UIImage
-    let isFullPage: Bool
+    let extracted: ExtractedPageText
     let sourceLabel: String
 }
 
-/// Floating translation card/popover displaying cropped/page preview, live Gemini academic translation, language switcher, and copy action.
+/// On-device full-page translation sheet powered exclusively by Apple's iOS 18 `Translation` framework
+/// (`TranslationSession` + `.translationTask`). Requires no API key, no quota, and automatically triggers
+/// iPadOS language pack downloads when needed.
 struct TranslationPopoverView: View {
-    let request: TranslationRequestItem
+    let request: FullPageTranslationRequest
     @Bindable var aiSettings: AISettingsStore
-    let onSelectAnotherRegion: () -> Void
-    let onOpenSettings: () -> Void
+    let onSelectRegionTranslate: () -> Void
     let onDismiss: () -> Void
 
     @State private var selectedLanguage: TranslationLanguage
-    @State private var translatedText: String?
-    @State private var isTranslating: Bool = false
+    @State private var translationConfig: TranslationSession.Configuration?
+    @State private var translatedParagraphs: [String] = []
+    @State private var isTranslating: Bool = true
     @State private var errorMessage: String?
+    @State private var showOriginalAlongside: Bool = false
     @State private var didCopy: Bool = false
+    @State private var showSystemFallbackPopover: Bool = false
 
     init(
-        request: TranslationRequestItem,
+        request: FullPageTranslationRequest,
         aiSettings: AISettingsStore,
-        onSelectAnotherRegion: @escaping () -> Void,
-        onOpenSettings: @escaping () -> Void,
+        onSelectRegionTranslate: @escaping () -> Void,
         onDismiss: @escaping () -> Void
     ) {
         self.request = request
         self.aiSettings = aiSettings
-        self.onSelectAnotherRegion = onSelectAnotherRegion
-        self.onOpenSettings = onOpenSettings
+        self.onSelectRegionTranslate = onSelectRegionTranslate
         self.onDismiss = onDismiss
         _selectedLanguage = State(initialValue: aiSettings.targetTranslationLanguage)
     }
 
+    private var combinedTranslatedText: String {
+        translatedParagraphs.joined(separator: "\n\n")
+    }
+
     var body: some View {
         VStack(spacing: 0) {
-            // Top bar
+            // Top Header
             HStack(spacing: 10) {
                 Image(systemName: "globe")
                     .font(.headline)
                     .foregroundStyle(Color.accentColor)
 
-                VStack(alignment: .leading, spacing: 1) {
-                    Text(request.isFullPage ? "Sayfa Çevirisi" : "Bölge Çevirisi")
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("Yerel Sayfa Çevirisi")
                         .font(.subheadline.weight(.bold))
-                    Text(request.sourceLabel)
-                        .font(.caption2)
-                        .foregroundStyle(.secondary)
-                        .lineLimit(1)
+                    HStack(spacing: 5) {
+                        Text(request.sourceLabel)
+                        Text("•")
+                        Text(request.extracted.source.rawValue)
+                    }
+                    .font(.caption2)
+                    .foregroundStyle(Color.secondary)
+                    .lineLimit(1)
                 }
 
                 Spacer()
 
-                Picker("Dil", selection: $selectedLanguage) {
+                Picker("Hedef Dil", selection: $selectedLanguage) {
                     ForEach(TranslationLanguage.allCases) { lang in
                         Text(lang.displayName).tag(lang)
                     }
@@ -65,7 +75,7 @@ struct TranslationPopoverView: View {
                 .labelsHidden()
                 .onChange(of: selectedLanguage) { _, newLang in
                     aiSettings.targetTranslationLanguage = newLang
-                    runTranslation(language: newLang)
+                    triggerTranslation(for: newLang)
                 }
 
                 Button {
@@ -73,7 +83,7 @@ struct TranslationPopoverView: View {
                 } label: {
                     Image(systemName: "xmark.circle.fill")
                         .font(.title3)
-                        .foregroundStyle(.secondary)
+                        .foregroundStyle(Color.secondary)
                 }
                 .buttonStyle(.plain)
             }
@@ -83,57 +93,91 @@ struct TranslationPopoverView: View {
 
             Divider()
 
+            // Display Mode Strip
+            HStack(spacing: 10) {
+                Label("Cihaz İçi Apple Çeviri (Sınırsız)", systemImage: "iphone.gen3")
+                    .font(.caption2.weight(.semibold))
+                    .foregroundStyle(Color.secondary)
+
+                Spacer()
+
+                Toggle("Orijinal + Çeviri", isOn: $showOriginalAlongside)
+                    .toggleStyle(.switch)
+                    .controlSize(.mini)
+                    .font(.caption)
+            }
+            .padding(.horizontal, 16)
+            .padding(.vertical, 8)
+            .background(Color(uiColor: .secondarySystemGroupedBackground))
+
+            Divider()
+
+            // Content Scroll Area
             ScrollView {
                 VStack(alignment: .leading, spacing: 14) {
-                    // Compact preview of the cropped region or page
-                    HStack(spacing: 12) {
-                        Image(uiImage: request.image)
-                            .resizable()
-                            .scaledToFit()
-                            .frame(maxHeight: 92)
-                            .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
-                            .overlay(
-                                RoundedRectangle(cornerRadius: 8, style: .continuous)
-                                    .strokeBorder(Color.primary.opacity(0.1), lineWidth: 1)
-                            )
-
-                        Spacer(minLength: 0)
-                    }
-
                     if isTranslating {
-                        HStack(spacing: 10) {
+                        VStack(spacing: 12) {
                             ProgressView()
-                            Text("\(selectedLanguage.displayName) diline çevriliyor...")
+                                .controlSize(.regular)
+                            Text("\(selectedLanguage.displayName) diline cihaz üzerinde çevriliyor...")
                                 .font(.subheadline.weight(.medium))
-                                .foregroundStyle(.secondary)
+                                .foregroundStyle(Color.secondary)
+                            Text("Dil paketi henüz yüklü değilse iPadOS indirme onayı isteyecektir.")
+                                .font(.caption)
+                                .foregroundStyle(Color.secondary)
+                                .multilineTextAlignment(.center)
                         }
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                        .padding(.vertical, 14)
+                        .frame(maxWidth: .infinity)
+                        .padding(.vertical, 32)
                     } else if let errorMessage {
-                        VStack(alignment: .leading, spacing: 10) {
+                        VStack(alignment: .leading, spacing: 12) {
                             Label(errorMessage, systemImage: "exclamationmark.triangle.fill")
                                 .font(.subheadline)
-                                .foregroundStyle(.red)
+                                .foregroundStyle(Color.red)
 
                             HStack(spacing: 10) {
                                 Button("Tekrar Dene") {
-                                    runTranslation(language: selectedLanguage)
+                                    triggerTranslation(for: selectedLanguage)
                                 }
                                 .buttonStyle(.borderedProminent)
                                 .controlSize(.small)
 
-                                if !aiSettings.hasAPIKey {
-                                    Button("Ayarları Aç") {
-                                        onOpenSettings()
-                                    }
-                                    .buttonStyle(.bordered)
-                                    .controlSize(.small)
+                                Button("Sistem Çevirisinde Aç") {
+                                    showSystemFallbackPopover = true
                                 }
+                                .buttonStyle(.bordered)
+                                .controlSize(.small)
                             }
                         }
                         .padding(.vertical, 8)
-                    } else if let translatedText {
-                        MarkdownMessageView(markdown: translatedText)
+                    } else if !translatedParagraphs.isEmpty {
+                        ForEach(Array(translatedParagraphs.enumerated()), id: \.offset) { index, translated in
+                            VStack(alignment: .leading, spacing: 6) {
+                                if showOriginalAlongside, index < request.extracted.paragraphs.count {
+                                    Text(request.extracted.paragraphs[index])
+                                        .font(.caption)
+                                        .foregroundStyle(Color.secondary)
+                                        .padding(10)
+                                        .frame(maxWidth: .infinity, alignment: .leading)
+                                        .background(
+                                            RoundedRectangle(cornerRadius: 8, style: .continuous)
+                                                .fill(Color(uiColor: .tertiarySystemFill))
+                                        )
+                                }
+
+                                Text(translated)
+                                    .font(.body)
+                                    .foregroundStyle(Color.primary)
+                                    .fixedSize(horizontal: false, vertical: true)
+                                    .textSelection(.enabled)
+                            }
+                            .frame(maxWidth: .infinity, alignment: .leading)
+
+                            if index < translatedParagraphs.count - 1 {
+                                Divider()
+                                    .opacity(0.45)
+                            }
+                        }
                     }
                 }
                 .padding(16)
@@ -141,12 +185,12 @@ struct TranslationPopoverView: View {
 
             Divider()
 
-            // Bottom action bar
+            // Bottom Action Bar
             HStack(spacing: 10) {
                 Button {
-                    onSelectAnotherRegion()
+                    onSelectRegionTranslate()
                 } label: {
-                    Label("Yeni Bölge Seç", systemImage: "crop")
+                    Label("Bölge Seçerek Çevir", systemImage: "crop")
                         .font(.caption.weight(.semibold))
                 }
                 .buttonStyle(.bordered)
@@ -154,9 +198,9 @@ struct TranslationPopoverView: View {
 
                 Spacer()
 
-                if let translatedText {
+                if !translatedParagraphs.isEmpty {
                     Button {
-                        UIPasteboard.general.string = translatedText
+                        UIPasteboard.general.string = combinedTranslatedText
                         didCopy = true
                         DispatchQueue.main.asyncAfter(deadline: .now() + 1.8) {
                             didCopy = false
@@ -176,7 +220,7 @@ struct TranslationPopoverView: View {
             .padding(.vertical, 10)
             .background(.bar)
         }
-        .frame(maxWidth: 500, maxHeight: 540)
+        .frame(maxWidth: 580, maxHeight: 620)
         .background(Color(uiColor: .systemBackground))
         .clipShape(RoundedRectangle(cornerRadius: 18, style: .continuous))
         .overlay(
@@ -184,37 +228,84 @@ struct TranslationPopoverView: View {
                 .strokeBorder(Color.primary.opacity(0.1), lineWidth: 1)
         )
         .shadow(color: .black.opacity(0.22), radius: 22, x: 0, y: 10)
-        .task(id: request.id) {
-            runTranslation(language: selectedLanguage)
+        .onAppear {
+            triggerTranslation(for: selectedLanguage)
+        }
+        .translationTask(translationConfig) { session in
+            await performOnDeviceTranslation(using: session)
+        }
+        .translationPresentation(
+            isPresented: $showSystemFallbackPopover,
+            text: request.extracted.fullText
+        )
+    }
+
+    private func triggerTranslation(for targetLanguage: TranslationLanguage) {
+        isTranslating = true
+        errorMessage = nil
+        translatedParagraphs = []
+
+        // If source language was confidently detected and differs from target, pass it so iOS can prompt download cleanly;
+        // otherwise pass source: nil for automatic detection.
+        let sourceLang: Locale.Language?
+        if let code = request.extracted.detectedLanguageCode,
+           code != targetLanguage.languageCode {
+            sourceLang = Locale.Language(identifier: code)
+        } else {
+            sourceLang = nil
+        }
+
+        if var existing = translationConfig,
+           existing.source == sourceLang,
+           existing.target == targetLanguage.localeLanguage {
+            existing.invalidate()
+            translationConfig = existing
+        } else {
+            translationConfig = TranslationSession.Configuration(
+                source: sourceLang,
+                target: targetLanguage.localeLanguage
+            )
         }
     }
 
-    private func runTranslation(language: TranslationLanguage) {
-        let apiKey = aiSettings.loadAPIKey()
-        guard !apiKey.isEmpty else {
-            errorMessage = GeminiClientError.missingAPIKey.localizedDescription
+    @MainActor
+    private func performOnDeviceTranslation(using session: TranslationSession) async {
+        let paragraphs = request.extracted.paragraphs.filter {
+            !$0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        }
+        guard !paragraphs.isEmpty else {
+            errorMessage = "Bu sayfada çevrilecek metin bulunamadı."
+            isTranslating = false
             return
         }
 
-        isTranslating = true
-        errorMessage = nil
-        translatedText = nil
+        do {
+            // Proactively trigger system language pack download approval when source & target are known
+            if translationConfig?.source != nil {
+                try await session.prepareTranslation()
+            }
 
-        let model = aiSettings.effectiveModelName
+            let requests: [TranslationSession.Request] = paragraphs.enumerated().map { idx, text in
+                TranslationSession.Request(sourceText: text, clientIdentifier: "\(idx)")
+            }
 
-        Task {
+            let responses = try await session.translations(from: requests)
+            translatedParagraphs = responses.map(\.targetText)
+            isTranslating = false
+        } catch {
+            // If prepareTranslation/batch failed with a language detection issue, fallback to single-string translate
             do {
-                let result = try await GeminiClient.translateImage(
-                    request.image,
-                    targetLanguage: language,
-                    isFullPage: request.isFullPage,
-                    apiKey: apiKey,
-                    model: model
-                )
-                translatedText = result
+                let single = try await session.translate(request.extracted.fullText)
+                translatedParagraphs = single.targetText
+                    .components(separatedBy: "\n\n")
+                    .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+                    .filter { !$0.isEmpty }
+                if translatedParagraphs.isEmpty {
+                    translatedParagraphs = [single.targetText]
+                }
                 isTranslating = false
-            } catch {
-                errorMessage = error.localizedDescription
+            } catch let fallbackError {
+                errorMessage = "Cihaz içi çeviri tamamlanamadı: \(fallbackError.localizedDescription)"
                 isTranslating = false
             }
         }

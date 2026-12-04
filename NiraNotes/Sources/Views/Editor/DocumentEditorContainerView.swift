@@ -1,4 +1,5 @@
 import SwiftUI
+import Translation
 import UIKit
 
 struct DocumentEditorContainerView: View {
@@ -15,13 +16,19 @@ struct DocumentEditorContainerView: View {
     @State private var switchingPane: EditorPaneSlot?
     @State private var toolPickerManager = WorkspaceToolPickerManager()
 
-    // Phase 3: Gemini AI Drawer & Instant Translation state
+    // Gemini AI Drawer (Gemini Web + API Assistant)
     @State private var isGeminiDrawerOpen: Bool = false
-    @State private var regionTranslatePane: EditorPaneSlot?
-    @State private var activeTranslationRequest: TranslationRequestItem?
-    @State private var isPreparingFullPageTranslation: Bool = false
     @State private var showSettingsSheet: Bool = false
-    @State private var showMissingAPIKeyAlert: Bool = false
+
+    // On-device Apple Translation + Vision OCR state (completely API-independent)
+    @State private var regionTranslatePane: EditorPaneSlot?
+    @State private var activeFullPageTranslation: FullPageTranslationRequest?
+    @State private var regionTranslationText: String = ""
+    @State private var isRegionTranslationPresented: Bool = false
+    @State private var isExtractingText: Bool = false
+    @State private var extractionProgressLabel: String = "Metin çıkarılıyor..."
+    @State private var translationNoticeMessage: String?
+
     @State private var paneContexts: [EditorPaneSlot: EditorPaneContext] = [:]
 
     private let minSplitRatio: CGFloat = 0.30
@@ -69,9 +76,9 @@ struct DocumentEditorContainerView: View {
                 }
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
 
-                // Non-blocking Right-Side Gemini AI Drawer
+                // Non-blocking Right-Side Gemini AI Drawer (Gemini Web + API Assistant)
                 if isGeminiDrawerOpen {
-                    let drawerWidth = min(max(outerGeometry.size.width * 0.38, 330), 430)
+                    let drawerWidth = min(max(outerGeometry.size.width * 0.44, 370), 500)
                     GeminiAssistantDrawerView(
                         aiSettings: aiSettings,
                         activePaneContext: activePaneContext,
@@ -89,15 +96,15 @@ struct DocumentEditorContainerView: View {
                     .zIndex(20)
                 }
 
-                // Full-page translation snapshot preparation indicator
-                if isPreparingFullPageTranslation {
+                // On-device text extraction / OCR progress overlay
+                if isExtractingText {
                     ZStack {
                         Color.black.opacity(0.22)
                             .ignoresSafeArea()
                         VStack(spacing: 10) {
                             ProgressView()
                                 .controlSize(.large)
-                            Text("Sayfa hazırlanıyor...")
+                            Text(extractionProgressLabel)
                                 .font(.subheadline.weight(.semibold))
                         }
                         .padding(.horizontal, 26)
@@ -108,28 +115,24 @@ struct DocumentEditorContainerView: View {
                     .zIndex(25)
                 }
 
-                // Floating Instant Translation Result Popover
-                if let translationRequest = activeTranslationRequest {
+                // Floating On-Device Full-Page Apple Translation Panel
+                if let translationRequest = activeFullPageTranslation {
                     ZStack {
                         Color.black.opacity(0.28)
                             .ignoresSafeArea()
                             .onTapGesture {
-                                activeTranslationRequest = nil
+                                activeFullPageTranslation = nil
                             }
 
                         TranslationPopoverView(
                             request: translationRequest,
                             aiSettings: aiSettings,
-                            onSelectAnotherRegion: {
-                                activeTranslationRequest = nil
+                            onSelectRegionTranslate: {
+                                activeFullPageTranslation = nil
                                 startRegionTranslation(in: targetPaneSlotForTools)
                             },
-                            onOpenSettings: {
-                                activeTranslationRequest = nil
-                                showSettingsSheet = true
-                            },
                             onDismiss: {
-                                activeTranslationRequest = nil
+                                activeFullPageTranslation = nil
                             }
                         )
                         .padding(24)
@@ -140,6 +143,11 @@ struct DocumentEditorContainerView: View {
                 }
             }
         }
+        // Native Apple system translation popover for cropped region OCR text
+        .translationPresentation(
+            isPresented: $isRegionTranslationPresented,
+            text: regionTranslationText
+        )
         .sheet(item: $switchingPane) { slot in
             NavigationStack {
                 SplitViewDocumentPickerView(
@@ -166,13 +174,15 @@ struct DocumentEditorContainerView: View {
         .sheet(isPresented: $showSettingsSheet) {
             SettingsView(aiSettings: aiSettings)
         }
-        .alert("Gemini API Anahtarı Gerekli", isPresented: $showMissingAPIKeyAlert) {
-            Button("Ayarları Aç") {
-                showSettingsSheet = true
+        .alert("Çeviri Bilgisi", isPresented: Binding(
+            get: { translationNoticeMessage != nil },
+            set: { if !$0 { translationNoticeMessage = nil } }
+        )) {
+            Button("Tamam", role: .cancel) {
+                translationNoticeMessage = nil
             }
-            Button("Vazgeç", role: .cancel) {}
         } message: {
-            Text("Gemini AI ve anında çeviri özelliklerini kullanmak için lütfen Ayarlar ekranından Google AI Studio Gemini API anahtarınızı girin.")
+            Text(translationNoticeMessage ?? "")
         }
         .onDisappear {
             toolPickerManager.hideAll()
@@ -234,7 +244,6 @@ struct DocumentEditorContainerView: View {
                     }
                     .coordinateSpace(name: "niraSplitWorkspace")
 
-                    // Subtle live percentage indicator while dragging divider
                     if dragStartRatio != nil {
                         let leftPct = Int((splitRatio * 100).rounded())
                         let rightPct = 100 - leftPct
@@ -312,7 +321,7 @@ struct DocumentEditorContainerView: View {
 
             Spacer(minLength: 6)
 
-            // Translate Menu (applies to active pane)
+            // On-Device Apple Translate Menu (works completely without API key)
             Menu {
                 Button {
                     startRegionTranslation(in: targetPaneSlotForTools)
@@ -341,7 +350,7 @@ struct DocumentEditorContainerView: View {
             .buttonStyle(.bordered)
             .controlSize(.small)
             .tint(regionTranslatePane != nil ? Color.accentColor : nil)
-            .help("Anında Çeviri")
+            .help("Yerel Cihaz İçi Çeviri (API Gerektirmez)")
 
             // Gemini AI Drawer Toggle
             Button {
@@ -362,10 +371,10 @@ struct DocumentEditorContainerView: View {
                                 : Color.accentColor.opacity(0.14)
                         )
                 )
-                .foregroundStyle(isGeminiDrawerOpen ? .white : Color.accentColor)
+                .foregroundStyle(isGeminiDrawerOpen ? Color.white : Color.accentColor)
             }
             .buttonStyle(.plain)
-            .help("Gemini AI Asistanını Aç/Kapat")
+            .help("Gemini AI Yan Panelini Aç/Kapat")
 
             // Global Pencil-Only Toggle
             Button {
@@ -386,12 +395,12 @@ struct DocumentEditorContainerView: View {
                                 : Color(uiColor: .secondarySystemFill)
                         )
                 )
-                .foregroundStyle(store.pencilOnlyMode ? .white : .primary)
+                .foregroundStyle(store.pencilOnlyMode ? Color.white : Color.primary)
             }
             .buttonStyle(.plain)
             .help("Sadece Apple Pencil ile Çiz modunu aç/kapat")
 
-            // Global ToolPicker Toggle
+            // Global Custom Pen Bar Toggle
             Button {
                 toolPickerManager.isToolPickerVisible.toggle()
             } label: {
@@ -401,10 +410,10 @@ struct DocumentEditorContainerView: View {
                         : "pencil.tip.crop.circle"
                 )
                 .font(.title3)
-                .foregroundStyle(toolPickerManager.isToolPickerVisible ? Color.accentColor : .secondary)
+                .foregroundStyle(toolPickerManager.isToolPickerVisible ? Color.accentColor : Color.secondary)
             }
             .buttonStyle(.plain)
-            .help("Kalem Araç Çubuğunu Göster/Gizle")
+            .help("Kalem Barını Göster/Gizle")
         }
         .padding(.horizontal, 12)
         .padding(.vertical, 8)
@@ -480,15 +489,8 @@ struct DocumentEditorContainerView: View {
                     onRegisterPaneContext: { registeredSlot, context in
                         paneContexts[registeredSlot] = context
                     },
-                    onRegionCaptured: { croppedImage, label in
-                        regionTranslatePane = nil
-                        withAnimation(.easeInOut(duration: 0.18)) {
-                            activeTranslationRequest = TranslationRequestItem(
-                                image: croppedImage,
-                                isFullPage: false,
-                                sourceLabel: label
-                            )
-                        }
+                    onRegionCaptured: { croppedImage, _ in
+                        handleCapturedRegionForLocalTranslation(croppedImage)
                     },
                     onCancelRegionTranslate: {
                         regionTranslatePane = nil
@@ -521,15 +523,8 @@ struct DocumentEditorContainerView: View {
                     onRegisterPaneContext: { registeredSlot, context in
                         paneContexts[registeredSlot] = context
                     },
-                    onRegionCaptured: { croppedImage, label in
-                        regionTranslatePane = nil
-                        withAnimation(.easeInOut(duration: 0.18)) {
-                            activeTranslationRequest = TranslationRequestItem(
-                                image: croppedImage,
-                                isFullPage: false,
-                                sourceLabel: label
-                            )
-                        }
+                    onRegionCaptured: { croppedImage, _ in
+                        handleCapturedRegionForLocalTranslation(croppedImage)
                     },
                     onCancelRegionTranslate: {
                         regionTranslatePane = nil
@@ -549,7 +544,7 @@ struct DocumentEditorContainerView: View {
         }
     }
 
-    // MARK: - Split View & AI Actions
+    // MARK: - Split View, AI & Local Translation Actions
 
     private func toggleSplitView() {
         regionTranslatePane = nil
@@ -587,33 +582,50 @@ struct DocumentEditorContainerView: View {
     }
 
     private func startRegionTranslation(in slot: EditorPaneSlot) {
-        guard aiSettings.hasAPIKey else {
-            showMissingAPIKeyAlert = true
-            return
-        }
+        // Completely local (Vision OCR + Apple Translation) — no API key required
         regionTranslatePane = slot
     }
 
-    private func startFullPageTranslation(in slot: EditorPaneSlot) {
-        guard aiSettings.hasAPIKey else {
-            showMissingAPIKeyAlert = true
-            return
+    private func handleCapturedRegionForLocalTranslation(_ croppedImage: UIImage) {
+        regionTranslatePane = nil
+        extractionProgressLabel = "Metin okunuyor (Vision OCR)..."
+        isExtractingText = true
+
+        Task {
+            let recognized = await LocalTextExtractor.recognizeText(in: croppedImage)
+            isExtractingText = false
+
+            let trimmed = recognized.trimmingCharacters(in: .whitespacesAndNewlines)
+            if trimmed.isEmpty {
+                translationNoticeMessage = "Seçilen bölgede okunabilir metin bulunamadı. Lütfen metni kapsayan biraz daha geniş bir alan seçin."
+            } else {
+                regionTranslationText = trimmed
+                isRegionTranslationPresented = true
+            }
         }
+    }
+
+    private func startFullPageTranslation(in slot: EditorPaneSlot) {
+        // Completely local (PDFPage.string / Vision OCR + Apple TranslationSession) — no API key required
         regionTranslatePane = nil
         guard let context = paneContexts[slot] ?? activePaneContext else { return }
 
-        isPreparingFullPageTranslation = true
+        extractionProgressLabel = "Sayfa metni çıkarılıyor..."
+        isExtractingText = true
+
         Task {
-            let fullPageImage = await context.renderFullPage()
-            isPreparingFullPageTranslation = false
-            if let image = fullPageImage {
+            let extracted = await context.extractPageText()
+            isExtractingText = false
+
+            if let extracted, !extracted.paragraphs.isEmpty {
                 withAnimation(.easeInOut(duration: 0.18)) {
-                    activeTranslationRequest = TranslationRequestItem(
-                        image: image,
-                        isFullPage: true,
+                    activeFullPageTranslation = FullPageTranslationRequest(
+                        extracted: extracted,
                         sourceLabel: context.pageLabel
                     )
                 }
+            } else {
+                translationNoticeMessage = "Bu sayfada çevrilecek okunabilir metin bulunamadı."
             }
         }
     }
