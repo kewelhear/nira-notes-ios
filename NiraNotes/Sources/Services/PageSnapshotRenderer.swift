@@ -12,6 +12,7 @@ enum PageSnapshotRenderer {
         store: LibraryStore,
         scale: CGFloat = 2.0
     ) async -> UIImage? {
+        store.flushPendingDrawingWrites()
         let drawingURL = store.notebookDrawingURL(documentID: document.id, pageID: pageID)
         let imagesMetadataURL = store.notebookImagesMetadataURL(documentID: document.id, pageID: pageID)
         let imagesDirectoryURL = store.imagesDirectoryURL(for: document.id)
@@ -66,6 +67,7 @@ enum PageSnapshotRenderer {
         store: LibraryStore,
         scale: CGFloat = 2.0
     ) async -> UIImage? {
+        store.flushPendingDrawingWrites()
         guard let sourcePDFURL = store.pdfURL(for: document) else { return nil }
         let drawingURL = store.pdfAnnotationURL(documentID: document.id, pageIndex: pageIndex)
         let imagesMetadataURL = store.pdfImagesMetadataURL(documentID: document.id, pageIndex: pageIndex)

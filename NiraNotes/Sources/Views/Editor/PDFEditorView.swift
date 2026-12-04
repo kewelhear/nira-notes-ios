@@ -208,6 +208,8 @@ struct PDFEditorView: View {
         }
         .onDisappear {
             controller.saveAll()
+            store.flushPendingDrawingWrites()
+            store.touchDocument(documentID)
         }
     }
 
@@ -484,12 +486,12 @@ struct PDFEditorView: View {
             }
         } label: {
             if compact {
-                Image(systemName: "wrench.and.screwdriver")
+                Image(systemName: "doc.text")
                     .font(.subheadline.weight(.medium))
                     .frame(width: 26, height: 26)
                     .foregroundStyle((isTranslating || isPortalBrowserOpen) ? Color.accentColor : Color.primary)
             } else {
-                Image(systemName: "wrench.and.screwdriver")
+                Image(systemName: "doc.text")
                     .font(.body.weight(.medium))
                     .frame(width: 30, height: 30)
             }

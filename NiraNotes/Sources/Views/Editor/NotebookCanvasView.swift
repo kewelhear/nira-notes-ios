@@ -34,6 +34,9 @@ final class NotebookCanvasController {
     }
 
     fileprivate func register(_ container: NiraNotebookPageView, for pageID: UUID) {
+        if pageContainers[pageID]?.container === container {
+            return
+        }
         cleanupDeadContainers()
         pageContainers[pageID] = WeakNotebookPageBox(container)
         if activePageID == nil {

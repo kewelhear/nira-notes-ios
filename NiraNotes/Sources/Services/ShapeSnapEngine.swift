@@ -947,7 +947,7 @@ final class DrawHoldShapeCoordinator {
             }
         }
 
-        // 4. Dashed Pen / Dotted Pen conversion to real PKDrawing strokes (lossless PDF export + erasable)
+        // 4. Dashed Pen / Dotted Pen / Double-Line Pen conversion to real PKDrawing strokes
         if activeTool == .dashedPen {
             let dashed = StrokePatternTransformer.makeDashedStrokes(from: targetStroke)
             if !dashed.isEmpty {
@@ -960,6 +960,13 @@ final class DrawHoldShapeCoordinator {
             if !dotted.isEmpty {
                 strokes.removeLast()
                 strokes.append(contentsOf: dotted)
+                didModify = true
+            }
+        } else if activeTool == .doubleLinePen {
+            let parallel = StrokePatternTransformer.makeDoubleLineStrokes(from: targetStroke)
+            if !parallel.isEmpty {
+                strokes.removeLast()
+                strokes.append(contentsOf: parallel)
                 didModify = true
             }
         }
@@ -976,9 +983,43 @@ final class DrawHoldShapeCoordinator {
     }
 }
 
-// MARK: - Dashed Pen, Dotted Pen & Straight Highlighter Stroke Transformer
+// MARK: - Dashed Pen, Dotted Pen, Double-Line Pen & Straight Highlighter Stroke Transformer
 
 enum StrokePatternTransformer {
+    /// Converts a single `PKStroke` into two crisp parallel offset `PKStroke` tracks for emphasis/underlining.
+    static func makeDoubleLineStrokes(from stroke: PKStroke) -> [PKStroke] {
+        let pts = ShapeSnapEngine.extractPoints(from: stroke)
+        guard pts.count >= 2 else { return [] }
+
+        let baseWidth = medianStrokeWidth(stroke)
+        let resampled = resampleAlongArc(points: pts, step: 4.0)
+        guard resampled.count >= 2 else { return [] }
+
+        let offset = max(baseWidth * 1.15, 3.2)
+        var upper: [CGPoint] = []
+        var lower: [CGPoint] = []
+        upper.reserveCapacity(resampled.count)
+        lower.reserveCapacity(resampled.count)
+
+        for i in 0..<resampled.count {
+            let prev = resampled[max(i - 1, 0)]
+            let next = resampled[min(i + 1, resampled.count - 1)]
+            let dx = next.x - prev.x
+            let dy = next.y - prev.y
+            let len = max(hypot(dx, dy), 0.001)
+            let nx = -dy / len
+            let ny = dx / len
+
+            let pt = resampled[i]
+            upper.append(CGPoint(x: pt.x + nx * offset, y: pt.y + ny * offset))
+            lower.append(CGPoint(x: pt.x - nx * offset, y: pt.y - ny * offset))
+        }
+
+        return [
+            buildStroke(points: upper, matching: stroke),
+            buildStroke(points: lower, matching: stroke)
+        ]
+    }
     /// Splits a continuous `PKStroke` along arc length into evenly spaced dash `PKStroke` segments.
     static func makeDashedStrokes(from stroke: PKStroke) -> [PKStroke] {
         let pts = ShapeSnapEngine.extractPoints(from: stroke)

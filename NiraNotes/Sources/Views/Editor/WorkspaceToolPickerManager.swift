@@ -10,16 +10,58 @@ enum EditorPaneSlot: String, Hashable, Identifiable, Sendable {
     var id: String { rawValue }
 }
 
-enum DrawingToolKind: String, CaseIterable, Identifiable, Sendable {
+enum ToolCategory: String, CaseIterable, Identifiable, Sendable {
+    case writing
+    case specialLines
+    case artAndMarkup
+    case editing
+
+    var id: String { rawValue }
+
+    var displayName: String {
+        switch self {
+        case .writing: return "Yazı Kalemleri"
+        case .specialLines: return "Özel Çizgi Kalemleri"
+        case .artAndMarkup: return "Sanat & İşaretleme"
+        case .editing: return "Düzenleme"
+        }
+    }
+
+    var systemImage: String {
+        switch self {
+        case .writing: return "pencil.and.outline"
+        case .specialLines: return "line.3.horizontal.decrease"
+        case .artAndMarkup: return "paintpalette"
+        case .editing: return "eraser"
+        }
+    }
+
+    var tools: [DrawingToolKind] {
+        switch self {
+        case .writing:
+            return [.ballpoint, .fountain, .fineliner, .calligraphy, .pencil]
+        case .specialLines:
+            return [.dashedPen, .dottedPen, .doubleLinePen]
+        case .artAndMarkup:
+            return [.highlighter, .crayon, .watercolor, .laserPointer]
+        case .editing:
+            return [.eraser, .lasso]
+        }
+    }
+}
+
+enum DrawingToolKind: String, CaseIterable, Identifiable, Codable, Sendable {
     case ballpoint
     case fountain
     case fineliner
+    case calligraphy
     case pencil
-    case crayon
-    case watercolor
     case dashedPen
     case dottedPen
+    case doubleLinePen
     case highlighter
+    case crayon
+    case watercolor
     case laserPointer
     case eraser
     case lasso
@@ -28,42 +70,47 @@ enum DrawingToolKind: String, CaseIterable, Identifiable, Sendable {
 
     var displayName: String {
         switch self {
-        case .ballpoint: return "Tükenmez Kalem"
+        case .ballpoint: return "Tükenmez"
         case .fountain: return "Dolma Kalem"
-        case .fineliner: return "Teknik Kalem"
+        case .fineliner: return "Teknik (Fineliner)"
+        case .calligraphy: return "Kaligrafi"
         case .pencil: return "Kurşun Kalem"
-        case .crayon: return "Pastel Boya"
-        case .watercolor: return "Fırça / Suluboya"
         case .dashedPen: return "Kesikli Çizgi"
         case .dottedPen: return "Noktalı Çizgi"
+        case .doubleLinePen: return "Çift Çizgi"
         case .highlighter: return "Fosforlu Kalem"
+        case .crayon: return "Pastel Boya"
+        case .watercolor: return "Fırça / Suluboya"
         case .laserPointer: return "Lazer İşaretçi"
         case .eraser: return "Silgi"
         case .lasso: return "Kement"
         }
     }
 
-    var systemImage: String {
+    var shortDescription: String {
         switch self {
-        case .ballpoint: return "pencil.line"
-        case .fountain: return "pencil.tip"
-        case .fineliner: return "scribble"
-        case .pencil: return "pencil"
-        case .crayon: return "scribble.variable"
-        case .watercolor: return "paintbrush.pointed.fill"
-        case .dashedPen: return "line.horizontal.3"
-        case .dottedPen: return "ellipsis"
-        case .highlighter: return "highlighter"
-        case .laserPointer: return "wand.and.rays"
-        case .eraser: return "eraser.fill"
-        case .lasso: return "lasso"
+        case .ballpoint: return "Sabit kalınlık, net günlük yazı"
+        case .fountain: return "Basınca ve eğime duyarlı akıcı uç"
+        case .fineliner: return "Çok ince ve keskin teknik çizim"
+        case .calligraphy: return "Geniş açılı estetik kaligrafi ucu"
+        case .pencil: return "Doğal grafit dokusu ve gölgeleme"
+        case .dashedPen: return "Otomatik eşit aralıklı kesikli çizgi"
+        case .dottedPen: return "Otomatik düzgün aralıklı noktalı çizgi"
+        case .doubleLinePen: return "Paralel çift çizgi ve alt çizme vurgusu"
+        case .highlighter: return "Yarı saydam metin işaretleme"
+        case .crayon: return "Dokulu mum boya ve eskiz"
+        case .watercolor: return "Yumuşak geçişli suluboya fırçası"
+        case .laserPointer: return "1.5 sn sonra solup kaybolan işaretçi"
+        case .eraser: return "Nesne veya piksel bazlı silme"
+        case .lasso: return "Çizimleri seçme ve taşıma"
         }
     }
 
     var isInkingTool: Bool {
         switch self {
-        case .ballpoint, .fountain, .fineliner, .pencil, .crayon, .watercolor,
-             .dashedPen, .dottedPen, .highlighter, .laserPointer:
+        case .ballpoint, .fountain, .fineliner, .calligraphy, .pencil,
+             .dashedPen, .dottedPen, .doubleLinePen,
+             .highlighter, .crayon, .watercolor, .laserPointer:
             return true
         case .eraser, .lasso:
             return false
@@ -72,8 +119,9 @@ enum DrawingToolKind: String, CaseIterable, Identifiable, Sendable {
 
     var supportsDrawAndHold: Bool {
         switch self {
-        case .ballpoint, .fountain, .fineliner, .pencil, .crayon, .watercolor,
-             .dashedPen, .dottedPen, .highlighter:
+        case .ballpoint, .fountain, .fineliner, .calligraphy, .pencil,
+             .dashedPen, .dottedPen, .doubleLinePen,
+             .highlighter, .crayon, .watercolor:
             return true
         case .laserPointer, .eraser, .lasso:
             return false
@@ -85,12 +133,14 @@ enum DrawingToolKind: String, CaseIterable, Identifiable, Sendable {
         case .ballpoint: return .monoline
         case .fountain: return .fountainPen
         case .fineliner: return .pen
+        case .calligraphy: return .fountainPen
         case .pencil: return .pencil
-        case .crayon: return .crayon
-        case .watercolor: return .watercolor
         case .dashedPen: return .monoline
         case .dottedPen: return .monoline
+        case .doubleLinePen: return .monoline
         case .highlighter: return .marker
+        case .crayon: return .crayon
+        case .watercolor: return .watercolor
         case .laserPointer: return .monoline
         case .eraser, .lasso: return nil
         }
@@ -101,12 +151,14 @@ enum DrawingToolKind: String, CaseIterable, Identifiable, Sendable {
         case .ballpoint: return 1.0...12.0
         case .fountain: return 1.5...16.0
         case .fineliner: return 0.6...6.0
+        case .calligraphy: return 3.0...22.0
         case .pencil: return 1.5...16.0
-        case .crayon: return 4.0...28.0
-        case .watercolor: return 6.0...36.0
         case .dashedPen: return 1.5...10.0
         case .dottedPen: return 2.0...12.0
+        case .doubleLinePen: return 1.2...6.5
         case .highlighter: return 8.0...36.0
+        case .crayon: return 4.0...28.0
+        case .watercolor: return 6.0...36.0
         case .laserPointer: return 3.0...12.0
         case .eraser: return 6.0...48.0
         case .lasso: return 1.0...1.0
@@ -118,12 +170,14 @@ enum DrawingToolKind: String, CaseIterable, Identifiable, Sendable {
         case .ballpoint: return [1.5, 2.5, 4.0, 6.5]
         case .fountain: return [2.0, 3.8, 6.0, 9.0]
         case .fineliner: return [0.8, 1.3, 2.0, 3.2]
+        case .calligraphy: return [4.5, 7.5, 11.0, 16.0]
         case .pencil: return [2.0, 3.5, 6.0, 10.0]
-        case .crayon: return [6.0, 10.0, 16.0, 24.0]
-        case .watercolor: return [8.0, 14.0, 22.0, 32.0]
         case .dashedPen: return [2.0, 3.5, 5.5, 8.0]
         case .dottedPen: return [2.5, 4.0, 6.5, 9.5]
+        case .doubleLinePen: return [1.6, 2.4, 3.6, 5.0]
         case .highlighter: return [12.0, 18.0, 24.0, 32.0]
+        case .crayon: return [6.0, 10.0, 16.0, 24.0]
+        case .watercolor: return [8.0, 14.0, 22.0, 32.0]
         case .laserPointer: return [4.0, 6.0, 8.5, 11.0]
         case .eraser: return [8.0, 16.0, 28.0, 42.0]
         case .lasso: return []
@@ -135,17 +189,38 @@ enum DrawingToolKind: String, CaseIterable, Identifiable, Sendable {
         case .ballpoint: return 2.5
         case .fountain: return 3.8
         case .fineliner: return 1.3
+        case .calligraphy: return 7.5
         case .pencil: return 3.5
-        case .crayon: return 10.0
-        case .watercolor: return 14.0
         case .dashedPen: return 3.2
         case .dottedPen: return 4.0
+        case .doubleLinePen: return 2.2
         case .highlighter: return 18.0
+        case .crayon: return 10.0
+        case .watercolor: return 14.0
         case .laserPointer: return 6.0
         case .eraser: return 16.0
         case .lasso: return 1.0
         }
     }
+
+    var defaultOpacity: CGFloat {
+        switch self {
+        case .highlighter: return 0.38
+        case .watercolor: return 0.72
+        case .laserPointer: return 0.92
+        default: return 1.0
+        }
+    }
+
+    static let defaultPinnedTools: [DrawingToolKind] = [
+        .ballpoint,
+        .fountain,
+        .pencil,
+        .highlighter,
+        .dashedPen,
+        .eraser,
+        .lasso
+    ]
 }
 
 enum EraserMode: String, CaseIterable, Identifiable, Sendable {
@@ -213,15 +288,26 @@ private final class WeakCanvasBox {
     }
 }
 
-/// Manages Nira Notes' embedded icon-first custom drawing toolbar state across single-pane and Split View editors
-/// without using Apple's floating `PKToolPicker`.
+/// Manages Nira Notes' embedded icon-first custom drawing toolbar & categorized tool library
+/// across single-pane and Split View editors without using Apple's floating `PKToolPicker`.
 @MainActor
 @Observable
 final class WorkspaceToolPickerManager {
+    private static let pinnedToolsKey = "com.kewelhear.niranotes.pinnedDrawingTools"
+
     var activePane: EditorPaneSlot = .primary
 
     /// Controls visibility of the embedded Custom Drawing Bar.
     var isToolPickerVisible: Bool = true
+
+    /// User-customizable list of tools pinned to the quick top bar.
+    var pinnedTools: [DrawingToolKind] {
+        didSet {
+            if let data = try? JSONEncoder().encode(pinnedTools) {
+                UserDefaults.standard.set(data, forKey: Self.pinnedToolsKey)
+            }
+        }
+    }
 
     var selectedTool: DrawingToolKind = .ballpoint {
         didSet {
@@ -261,25 +347,44 @@ final class WorkspaceToolPickerManager {
         .ballpoint: DrawingToolKind.ballpoint.defaultWidth,
         .fountain: DrawingToolKind.fountain.defaultWidth,
         .fineliner: DrawingToolKind.fineliner.defaultWidth,
+        .calligraphy: DrawingToolKind.calligraphy.defaultWidth,
         .pencil: DrawingToolKind.pencil.defaultWidth,
-        .crayon: DrawingToolKind.crayon.defaultWidth,
-        .watercolor: DrawingToolKind.watercolor.defaultWidth,
         .dashedPen: DrawingToolKind.dashedPen.defaultWidth,
         .dottedPen: DrawingToolKind.dottedPen.defaultWidth,
+        .doubleLinePen: DrawingToolKind.doubleLinePen.defaultWidth,
         .highlighter: DrawingToolKind.highlighter.defaultWidth,
+        .crayon: DrawingToolKind.crayon.defaultWidth,
+        .watercolor: DrawingToolKind.watercolor.defaultWidth,
         .laserPointer: DrawingToolKind.laserPointer.defaultWidth
+    ]
+
+    private var toolOpacities: [DrawingToolKind: CGFloat] = [
+        .ballpoint: 1.0,
+        .fountain: 1.0,
+        .fineliner: 1.0,
+        .calligraphy: 1.0,
+        .pencil: 1.0,
+        .dashedPen: 1.0,
+        .dottedPen: 1.0,
+        .doubleLinePen: 1.0,
+        .highlighter: 0.38,
+        .crayon: 1.0,
+        .watercolor: 0.72,
+        .laserPointer: 0.92
     ]
 
     private var toolColors: [DrawingToolKind: UIColor] = [
         .ballpoint: PenColorPreset.standardPenPalette[0].uiColor,
         .fountain: PenColorPreset.standardPenPalette[1].uiColor,
         .fineliner: PenColorPreset.standardPenPalette[0].uiColor,
+        .calligraphy: PenColorPreset.standardPenPalette[5].uiColor,
         .pencil: UIColor(red: 0.22, green: 0.23, blue: 0.26, alpha: 1.0),
-        .crayon: PenColorPreset.standardPenPalette[4].uiColor,
-        .watercolor: PenColorPreset.standardPenPalette[5].uiColor,
         .dashedPen: PenColorPreset.standardPenPalette[1].uiColor,
         .dottedPen: PenColorPreset.standardPenPalette[3].uiColor,
+        .doubleLinePen: PenColorPreset.standardPenPalette[2].uiColor,
         .highlighter: PenColorPreset.highlighterPalette[0].uiColor,
+        .crayon: PenColorPreset.standardPenPalette[4].uiColor,
+        .watercolor: PenColorPreset.standardPenPalette[5].uiColor,
         .laserPointer: UIColor(red: 0.96, green: 0.16, blue: 0.20, alpha: 1.0)
     ]
 
@@ -294,23 +399,93 @@ final class WorkspaceToolPickerManager {
     @ObservationIgnored private var paneInsertImageHandlers: [EditorPaneSlot: ([UIImage]) -> Void] = [:]
     @ObservationIgnored var onRequestInsertMedia: ((MediaInsertSource) -> Void)?
 
+    init() {
+        if let data = UserDefaults.standard.data(forKey: Self.pinnedToolsKey),
+           let decoded = try? JSONDecoder().decode([DrawingToolKind].self, from: data),
+           !decoded.isEmpty {
+            self.pinnedTools = decoded
+        } else {
+            self.pinnedTools = DrawingToolKind.defaultPinnedTools
+        }
+    }
+
+    // MARK: - Top Bar Pinning
+
+    /// Tools currently displayed in the quick top bar (pinned tools, plus the active tool if unpinned).
+    var visibleToolbarTools: [DrawingToolKind] {
+        var list = pinnedTools
+        if !list.contains(selectedTool) {
+            list.append(selectedTool)
+        }
+        return list
+    }
+
+    func isPinned(_ tool: DrawingToolKind) -> Bool {
+        pinnedTools.contains(tool)
+    }
+
+    func togglePin(_ tool: DrawingToolKind) {
+        if let idx = pinnedTools.firstIndex(of: tool) {
+            // Always keep at least 2 tools pinned in the top bar
+            guard pinnedTools.count > 2 else { return }
+            pinnedTools.remove(at: idx)
+        } else {
+            pinnedTools.append(tool)
+        }
+    }
+
+    // MARK: - Width, Opacity & Color
+
     var currentWidth: CGFloat {
-        if selectedTool == .eraser {
+        width(for: selectedTool)
+    }
+
+    func width(for tool: DrawingToolKind) -> CGFloat {
+        if tool == .eraser {
             return eraserWidth
         }
-        return toolWidths[selectedTool] ?? selectedTool.defaultWidth
+        return toolWidths[tool] ?? tool.defaultWidth
     }
 
     func setCurrentWidth(_ newWidth: CGFloat) {
-        let range = selectedTool.widthRange
+        setWidth(newWidth, for: selectedTool)
+    }
+
+    func setWidth(_ newWidth: CGFloat, for tool: DrawingToolKind) {
+        let range = tool.widthRange
         let clamped = min(max(newWidth, range.lowerBound), range.upperBound)
-        if selectedTool == .eraser {
+        if tool == .eraser {
             if abs(eraserWidth - clamped) > 0.01 {
                 eraserWidth = clamped
             }
-        } else if selectedTool.isInkingTool {
-            if abs((toolWidths[selectedTool] ?? selectedTool.defaultWidth) - clamped) > 0.01 {
-                toolWidths[selectedTool] = clamped
+        } else if tool.isInkingTool {
+            if abs((toolWidths[tool] ?? tool.defaultWidth) - clamped) > 0.01 {
+                toolWidths[tool] = clamped
+                if selectedTool == tool {
+                    applyCurrentToolToAllCanvases()
+                }
+            }
+        }
+    }
+
+    var currentOpacity: CGFloat {
+        opacity(for: selectedTool)
+    }
+
+    func opacity(for tool: DrawingToolKind) -> CGFloat {
+        toolOpacities[tool] ?? tool.defaultOpacity
+    }
+
+    func setCurrentOpacity(_ newOpacity: CGFloat) {
+        setOpacity(newOpacity, for: selectedTool)
+    }
+
+    func setOpacity(_ newOpacity: CGFloat, for tool: DrawingToolKind) {
+        guard tool.isInkingTool else { return }
+        let clamped = min(max(newOpacity, 0.15), 1.0)
+        if abs((toolOpacities[tool] ?? tool.defaultOpacity) - clamped) > 0.01 {
+            toolOpacities[tool] = clamped
+            if selectedTool == tool {
                 applyCurrentToolToAllCanvases()
             }
         }
@@ -348,36 +523,37 @@ final class WorkspaceToolPickerManager {
 
     func pkTool(forWidthScale widthScale: CGFloat) -> PKTool {
         let safeScale = min(max(widthScale, 0.20), 2.5)
+        let alpha = opacity(for: selectedTool)
 
         switch selectedTool {
-        case .ballpoint, .fountain, .fineliner, .pencil, .crayon, .dashedPen, .dottedPen:
+        case .ballpoint, .fountain, .fineliner, .calligraphy, .pencil,
+             .crayon, .dashedPen, .dottedPen, .doubleLinePen:
             let inkType = selectedTool.inkType ?? .monoline
             let rawWidth = (toolWidths[selectedTool] ?? selectedTool.defaultWidth) * safeScale
             let clamped = min(max(rawWidth, 0.35), inkType.validWidthRange.upperBound)
-            let opaqueColor = (toolColors[selectedTool] ?? .black).withAlphaComponent(1.0)
-            return PKInkingTool(inkType, color: opaqueColor, width: clamped)
+            let colored = (toolColors[selectedTool] ?? .black).withAlphaComponent(alpha)
+            return PKInkingTool(inkType, color: colored, width: clamped)
 
         case .watercolor:
             let inkType = PKInkingTool.InkType.watercolor
             let rawWidth = (toolWidths[.watercolor] ?? DrawingToolKind.watercolor.defaultWidth) * safeScale
             let clamped = min(max(rawWidth, 2.0), inkType.validWidthRange.upperBound)
             let baseColor = toolColors[.watercolor] ?? PenColorPreset.standardPenPalette[5].uiColor
-            return PKInkingTool(inkType, color: baseColor.withAlphaComponent(0.75), width: clamped)
+            return PKInkingTool(inkType, color: baseColor.withAlphaComponent(alpha), width: clamped)
 
         case .highlighter:
             let inkType = PKInkingTool.InkType.marker
             let rawWidth = (toolWidths[.highlighter] ?? DrawingToolKind.highlighter.defaultWidth) * safeScale
             let clamped = min(max(rawWidth, 2.0), inkType.validWidthRange.upperBound)
             let baseColor = toolColors[.highlighter] ?? PenColorPreset.highlighterPalette[0].uiColor
-            let translucentColor = baseColor.withAlphaComponent(0.38)
-            return PKInkingTool(inkType, color: translucentColor, width: clamped)
+            return PKInkingTool(inkType, color: baseColor.withAlphaComponent(alpha), width: clamped)
 
         case .laserPointer:
             let inkType = PKInkingTool.InkType.monoline
             let rawWidth = (toolWidths[.laserPointer] ?? DrawingToolKind.laserPointer.defaultWidth) * safeScale
             let clamped = min(max(rawWidth, 2.0), inkType.validWidthRange.upperBound)
             let baseColor = toolColors[.laserPointer] ?? UIColor(red: 0.96, green: 0.16, blue: 0.20, alpha: 1.0)
-            return PKInkingTool(inkType, color: baseColor.withAlphaComponent(0.92), width: clamped)
+            return PKInkingTool(inkType, color: baseColor.withAlphaComponent(alpha), width: clamped)
 
         case .eraser:
             let scaledEraserWidth = min(max(eraserWidth * safeScale, 2.0), 64.0)

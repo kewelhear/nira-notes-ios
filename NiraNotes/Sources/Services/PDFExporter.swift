@@ -24,6 +24,7 @@ enum PDFExporter {
     /// Exports a Notebook or annotated PDF document to a high-resolution, lossless temporary `.pdf` file.
     @MainActor
     static func export(document: NoteDocument, store: LibraryStore) async throws -> URL {
+        store.flushPendingDrawingWrites()
         let outputURL = makeExportFileURL(for: document.title)
 
         switch document.kind {

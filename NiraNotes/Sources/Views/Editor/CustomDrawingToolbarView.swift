@@ -1,11 +1,12 @@
 import SwiftUI
 import UIKit
 
-/// Icon-first embedded horizontal scrollable custom pen and drawing toolbar (no text labels on tools).
-/// Selected tools lift subtly and glow in the app's accent color; long-pressing or hovering reveals the tool name.
+/// Clean icon-first embedded custom drawing bar using distinct custom SwiftUI `Path` pen silhouettes,
+/// pinned favorite tools, and a dedicated "Tüm Kalemler / Araç Paneli" (`square.grid.2x2`) button.
 struct CustomDrawingToolbarView: View {
     @Bindable var manager: WorkspaceToolPickerManager
 
+    @State private var showToolLibraryPopover: Bool = false
     @State private var showEraserPopover: Bool = false
     @State private var showHighlighterPopover: Bool = false
     @State private var showWidthPopover: Bool = false
@@ -25,6 +26,13 @@ struct CustomDrawingToolbarView: View {
         )
     }
 
+    private var activeOpacityBinding: Binding<CGFloat> {
+        Binding(
+            get: { manager.currentOpacity },
+            set: { manager.setCurrentOpacity($0) }
+        )
+    }
+
     private var activePalette: [PenColorPreset] {
         manager.selectedTool == .highlighter
             ? PenColorPreset.highlighterPalette
@@ -35,15 +43,40 @@ struct CustomDrawingToolbarView: View {
         ZStack(alignment: .top) {
             ScrollView(.horizontal, showsIndicators: false) {
                 HStack(spacing: 10) {
-                    // MARK: - Icon-Only Drawing Tools (12 Tools)
+                    // MARK: - Pinned Custom Vector Drawing Tools
                     HStack(spacing: 6) {
-                        ForEach(DrawingToolKind.allCases) { tool in
+                        ForEach(manager.visibleToolbarTools) { tool in
                             toolIconButton(for: tool)
                         }
+
+                        // "Tüm Kalemler / Araç Paneli" Big Popover Button
+                        Button {
+                            showToolLibraryPopover = true
+                        } label: {
+                            ZStack {
+                                RoundedRectangle(cornerRadius: 12, style: .continuous)
+                                    .fill(Color.accentColor.opacity(0.13))
+                                    .overlay(
+                                        RoundedRectangle(cornerRadius: 12, style: .continuous)
+                                            .strokeBorder(Color.accentColor.opacity(0.32), lineWidth: 1)
+                                    )
+                                Image(systemName: "square.grid.2x2")
+                                    .font(.system(size: 16, weight: .semibold))
+                                    .foregroundStyle(Color.accentColor)
+                            }
+                            .frame(width: 40, height: 38)
+                        }
+                        .buttonStyle(.plain)
+                        .popover(isPresented: $showToolLibraryPopover, arrowEdge: .top) {
+                            ToolLibraryPopoverView(manager: manager) {
+                                showToolLibraryPopover = false
+                            }
+                        }
+                        .help("Tüm Kalemler ve Araç Paneli")
                     }
                     .padding(.vertical, 4)
 
-                    // MARK: - Thickness Presets + Fine Slider
+                    // MARK: - Thickness Presets + Fine Slider (Width & Opacity)
                     if manager.selectedTool != .lasso {
                         toolbarDivider
 
@@ -71,9 +104,9 @@ struct CustomDrawingToolbarView: View {
                             }
                             .buttonStyle(.plain)
                             .popover(isPresented: $showWidthPopover, arrowEdge: .top) {
-                                widthSliderPopover
+                                widthAndOpacityPopover
                             }
-                            .help("İnce kalınlık ayarı")
+                            .help("Kalınlık ve opaklık ayarı")
                         }
                     }
 
@@ -187,7 +220,7 @@ struct CustomDrawingToolbarView: View {
         }
     }
 
-    // MARK: - Icon-Only Tool Button
+    // MARK: - Custom Vector Tool Button
 
     @ViewBuilder
     private func toolIconButton(for tool: DrawingToolKind) -> some View {
@@ -210,7 +243,7 @@ struct CustomDrawingToolbarView: View {
                     .fill(
                         isSelected
                             ? Color.accentColor.opacity(0.18)
-                            : Color(uiColor: .secondarySystemFill).opacity(0.75)
+                            : Color(uiColor: .secondarySystemFill).opacity(0.72)
                     )
                     .overlay(
                         RoundedRectangle(cornerRadius: 12, style: .continuous)
@@ -226,15 +259,16 @@ struct CustomDrawingToolbarView: View {
                         y: isSelected ? 3 : 0
                     )
 
-                ToolNibIconView(
+                CustomToolIconView(
                     tool: tool,
                     inkColor: inkColor,
                     isSelected: isSelected,
                     isHighlighterStraightLocked: manager.highlighterStraightLineLock
                 )
             }
-            .frame(width: 40, height: 38)
-            .offset(y: isSelected ? -3.5 : 0)
+            .frame(width: 42, height: 40)
+            .scaleEffect(isSelected ? 1.05 : 1.0)
+            .offset(y: isSelected ? -4.0 : 0)
             .animation(.spring(response: 0.24, dampingFraction: 0.72), value: isSelected)
         }
         .buttonStyle(.plain)
@@ -415,7 +449,7 @@ struct CustomDrawingToolbarView: View {
         .frame(width: 280)
     }
 
-    private var widthSliderPopover: some View {
+    private var widthAndOpacityPopover: some View {
         VStack(alignment: .leading, spacing: 12) {
             HStack {
                 Text("\(manager.selectedTool.displayName) Kalınlığı")
@@ -431,18 +465,29 @@ struct CustomDrawingToolbarView: View {
                 in: manager.selectedTool.widthRange
             )
 
-            Capsule()
-                .fill(
-                    manager.selectedTool == .highlighter
-                        ? manager.currentSwiftUIColor.opacity(0.45)
-                        : (manager.selectedTool.isInkingTool ? manager.currentSwiftUIColor : Color.primary)
-                )
-                .frame(height: min(max(manager.currentWidth, 1.5), 24))
-                .frame(maxWidth: .infinity)
-                .padding(.vertical, 4)
+            if manager.selectedTool.isInkingTool {
+                HStack {
+                    Text("Opaklık")
+                        .font(.subheadline.weight(.semibold))
+                    Spacer()
+                    Text("\(Int((manager.currentOpacity * 100).rounded()))%")
+                        .font(.caption.monospacedDigit().weight(.bold))
+                        .foregroundStyle(Color.accentColor)
+                }
+
+                Slider(value: activeOpacityBinding, in: 0.15...1.0)
+            }
+
+            ToolStrokePreviewView(
+                tool: manager.selectedTool,
+                color: manager.currentSwiftUIColor,
+                width: manager.currentWidth,
+                opacity: manager.currentOpacity
+            )
+            .padding(.top, 2)
         }
         .padding(16)
-        .frame(width: 250)
+        .frame(width: 260)
     }
 
     private var toolbarDivider: some View {
@@ -457,108 +502,5 @@ struct CustomDrawingToolbarView: View {
         lhs.getRed(&r1, green: &g1, blue: &b1, alpha: &a1)
         rhs.getRed(&r2, green: &g2, blue: &b2, alpha: &a2)
         return abs(r1 - r2) < 0.04 && abs(g1 - g2) < 0.04 && abs(b1 - b2) < 0.04
-    }
-}
-
-// MARK: - Distinct Custom Vector/SF Symbol Tool Nib Icons
-
-private struct ToolNibIconView: View {
-    let tool: DrawingToolKind
-    let inkColor: Color
-    let isSelected: Bool
-    let isHighlighterStraightLocked: Bool
-
-    var body: some View {
-        ZStack(alignment: .bottomTrailing) {
-            switch tool {
-            case .dashedPen:
-                VStack(spacing: 3) {
-                    Image(systemName: "pencil.tip")
-                        .font(.system(size: 14, weight: .semibold))
-                        .foregroundStyle(isSelected ? Color.accentColor : Color.primary)
-                    HStack(spacing: 2.5) {
-                        Capsule().fill(inkColor).frame(width: 6, height: 2.4)
-                        Capsule().fill(inkColor).frame(width: 6, height: 2.4)
-                        Capsule().fill(inkColor).frame(width: 6, height: 2.4)
-                    }
-                }
-
-            case .dottedPen:
-                VStack(spacing: 3) {
-                    Image(systemName: "pencil.tip")
-                        .font(.system(size: 14, weight: .semibold))
-                        .foregroundStyle(isSelected ? Color.accentColor : Color.primary)
-                    HStack(spacing: 3) {
-                        Circle().fill(inkColor).frame(width: 3.4, height: 3.4)
-                        Circle().fill(inkColor).frame(width: 3.4, height: 3.4)
-                        Circle().fill(inkColor).frame(width: 3.4, height: 3.4)
-                        Circle().fill(inkColor).frame(width: 3.4, height: 3.4)
-                    }
-                }
-
-            case .laserPointer:
-                ZStack {
-                    Circle()
-                        .fill(inkColor.opacity(0.32))
-                        .frame(width: 24, height: 24)
-                    Image(systemName: "wand.and.rays")
-                        .font(.system(size: 16, weight: .semibold))
-                        .foregroundStyle(inkColor)
-                }
-
-            case .highlighter:
-                ZStack(alignment: .topTrailing) {
-                    VStack(spacing: 2) {
-                        Image(systemName: "highlighter")
-                            .font(.system(size: 16, weight: .semibold))
-                            .foregroundStyle(isSelected ? Color.accentColor : Color.primary)
-                        RoundedRectangle(cornerRadius: 2)
-                            .fill(inkColor.opacity(0.65))
-                            .frame(width: 20, height: 4)
-                    }
-                    if isHighlighterStraightLocked {
-                        Image(systemName: "ruler.fill")
-                            .font(.system(size: 8, weight: .bold))
-                            .foregroundStyle(Color.accentColor)
-                            .offset(x: 4, y: -3)
-                    }
-                }
-
-            case .crayon:
-                VStack(spacing: 2) {
-                    Image(systemName: "scribble.variable")
-                        .font(.system(size: 16, weight: .bold))
-                        .foregroundStyle(inkColor)
-                }
-
-            case .watercolor:
-                Image(systemName: "paintbrush.pointed.fill")
-                    .font(.system(size: 17, weight: .semibold))
-                    .foregroundStyle(inkColor)
-
-            case .eraser:
-                Image(systemName: "eraser.fill")
-                    .font(.system(size: 16, weight: .semibold))
-                    .foregroundStyle(isSelected ? Color.accentColor : Color.pink.opacity(0.85))
-
-            case .lasso:
-                Image(systemName: "lasso")
-                    .font(.system(size: 17, weight: .semibold))
-                    .foregroundStyle(isSelected ? Color.accentColor : Color.primary)
-
-            default:
-                // Ballpoint, Fountain, Fineliner, Pencil
-                Image(systemName: tool.systemImage)
-                    .font(.system(size: 17, weight: isSelected ? .bold : .medium))
-                    .foregroundStyle(isSelected ? Color.accentColor : Color.primary)
-                    .overlay(alignment: .bottomTrailing) {
-                        Circle()
-                            .fill(inkColor)
-                            .frame(width: 8, height: 8)
-                            .overlay(Circle().strokeBorder(Color.white, lineWidth: 1.1))
-                            .offset(x: 5, y: 4)
-                    }
-            }
-        }
     }
 }

@@ -584,6 +584,15 @@ final class LibraryStore {
 
     // MARK: - PencilKit Drawing Persistence
 
+    private static let drawingWriteQueue = DispatchQueue(
+        label: "com.kewelhear.niranotes.drawingWrite",
+        qos: .utility
+    )
+
+    func flushPendingDrawingWrites() {
+        Self.drawingWriteQueue.sync {}
+    }
+
     nonisolated static func readDrawing(at url: URL) -> PKDrawing {
         guard FileManager.default.fileExists(atPath: url.path),
               let data = try? Data(contentsOf: url),
@@ -597,19 +606,28 @@ final class LibraryStore {
         Self.readDrawing(at: notebookDrawingURL(documentID: documentID, pageID: pageID))
     }
 
-    func saveNotebookDrawing(_ drawing: PKDrawing, documentID: UUID, pageID: UUID) {
+    /// Persists a notebook page's `PKDrawing` silently without mutating `@Observable documents`
+    /// so SwiftUI's `ScrollView` and active zoom/scroll offset are NEVER reset when lifting the pencil.
+    func saveNotebookDrawing(
+        _ drawing: PKDrawing,
+        documentID: UUID,
+        pageID: UUID,
+        synchronous: Bool = false
+    ) {
         let dir = notebookPagesDirectoryURL(for: documentID)
         let url = notebookDrawingURL(documentID: documentID, pageID: pageID)
-        do {
-            try fileManager.createDirectory(at: dir, withIntermediateDirectories: true)
-            let data = drawing.dataRepresentation()
-            try data.write(to: url, options: [.atomic])
-            if let docIndex = documents.firstIndex(where: { $0.id == documentID }) {
-                documents[docIndex].updatedAt = Date()
-                saveIndex()
-            }
-        } catch {
-            errorMessage = "Sayfa çizimi kaydedilemedi: \(error.localizedDescription)"
+        let data = drawing.dataRepresentation()
+
+        let writeBlock = {
+            let fm = FileManager.default
+            try? fm.createDirectory(at: dir, withIntermediateDirectories: true)
+            try? data.write(to: url, options: [.atomic])
+        }
+
+        if synchronous {
+            Self.drawingWriteQueue.sync(execute: writeBlock)
+        } else {
+            Self.drawingWriteQueue.async(execute: writeBlock)
         }
     }
 
@@ -623,25 +641,35 @@ final class LibraryStore {
         return drawing
     }
 
-    func savePDFAnnotation(_ drawing: PKDrawing, documentID: UUID, pageIndex: Int) {
+    /// Persists a PDF page's `PKDrawing` silently without mutating `@Observable documents`
+    /// so zoom level and scroll offset remain completely untouched while writing.
+    func savePDFAnnotation(
+        _ drawing: PKDrawing,
+        documentID: UUID,
+        pageIndex: Int,
+        synchronous: Bool = false
+    ) {
         let dir = pdfAnnotationsDirectoryURL(for: documentID)
         let url = pdfAnnotationURL(documentID: documentID, pageIndex: pageIndex)
-        do {
-            try fileManager.createDirectory(at: dir, withIntermediateDirectories: true)
-            if drawing.strokes.isEmpty {
-                if fileManager.fileExists(atPath: url.path) {
-                    try fileManager.removeItem(at: url)
+        let isEmpty = drawing.strokes.isEmpty
+        let data = isEmpty ? nil : drawing.dataRepresentation()
+
+        let writeBlock = {
+            let fm = FileManager.default
+            try? fm.createDirectory(at: dir, withIntermediateDirectories: true)
+            if isEmpty {
+                if fm.fileExists(atPath: url.path) {
+                    try? fm.removeItem(at: url)
                 }
-            } else {
-                let data = drawing.dataRepresentation()
-                try data.write(to: url, options: [.atomic])
+            } else if let data {
+                try? data.write(to: url, options: [.atomic])
             }
-            if let docIndex = documents.firstIndex(where: { $0.id == documentID }) {
-                documents[docIndex].updatedAt = Date()
-                saveIndex()
-            }
-        } catch {
-            errorMessage = "PDF notu kaydedilemedi: \(error.localizedDescription)"
+        }
+
+        if synchronous {
+            Self.drawingWriteQueue.sync(execute: writeBlock)
+        } else {
+            Self.drawingWriteQueue.async(execute: writeBlock)
         }
     }
 
@@ -709,22 +737,19 @@ final class LibraryStore {
         documentID: UUID
     ) {
         let dir = metadataURL.deletingLastPathComponent()
-        do {
-            try fileManager.createDirectory(at: dir, withIntermediateDirectories: true)
-            if attachments.isEmpty {
-                if fileManager.fileExists(atPath: metadataURL.path) {
-                    try fileManager.removeItem(at: metadataURL)
+        let encodedData = attachments.isEmpty ? nil : (try? encoder.encode(attachments))
+        let isEmpty = attachments.isEmpty
+
+        Self.drawingWriteQueue.async {
+            let fm = FileManager.default
+            try? fm.createDirectory(at: dir, withIntermediateDirectories: true)
+            if isEmpty {
+                if fm.fileExists(atPath: metadataURL.path) {
+                    try? fm.removeItem(at: metadataURL)
                 }
-            } else {
-                let data = try encoder.encode(attachments)
-                try data.write(to: metadataURL, options: [.atomic])
+            } else if let encodedData {
+                try? encodedData.write(to: metadataURL, options: [.atomic])
             }
-            if let docIndex = documents.firstIndex(where: { $0.id == documentID }) {
-                documents[docIndex].updatedAt = Date()
-                saveIndex()
-            }
-        } catch {
-            errorMessage = "Sayfa görselleri kaydedilemedi: \(error.localizedDescription)"
         }
     }
 

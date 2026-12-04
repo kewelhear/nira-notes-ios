@@ -39,6 +39,7 @@ struct NotebookEditorView: View {
     @State private var zoomScale: CGFloat = 1.0
     @State private var gestureBaseZoom: CGFloat?
     @State private var scrollTargetPageID: UUID?
+    @State private var didPerformInitialAppear: Bool = false
 
     @State private var activeSheet: NotebookModalSheet?
     @State private var showClearConfirmation: Bool = false
@@ -76,19 +77,25 @@ struct NotebookEditorView: View {
             }
         }
         .onAppear {
+            guard !didPerformInitialAppear else { return }
+            didPerformInitialAppear = true
             if let doc = document {
                 let idx = min(doc.lastViewedPageIndex, max(doc.pages.count - 1, 0))
                 currentPageIndex = idx
                 if idx < doc.pages.count {
                     canvasController.activePageID = doc.pages[idx].id
-                    scrollTargetPageID = doc.pages[idx].id
+                    if idx > 0 {
+                        scrollTargetPageID = doc.pages[idx].id
+                    }
                 }
                 publishPaneContext(for: doc, pageIndex: idx)
             }
         }
         .onDisappear {
             canvasController.saveNow()
+            store.flushPendingDrawingWrites()
             store.updateLastViewedPage(documentID: documentID, pageIndex: currentPageIndex)
+            store.touchDocument(documentID)
         }
     }
 
@@ -111,16 +118,18 @@ struct NotebookEditorView: View {
                 }
 
                 ZStack {
-                    // Continuous Vertical Scrolling Notebook Feed (Acrobat / Word style)
+                    // Continuous Vertical Scrolling Notebook Feed with fixed 2D axes
+                    // (never dynamically switches axes so UIScrollView is never recreated during zoom/draw)
                     GeometryReader { geo in
                         let baseWidth = max(min(geo.size.width - 36, 920), 260)
                         let renderedPageWidth = baseWidth * zoomScale
                         let renderedPageHeight = renderedPageWidth / doc.pageOrientation.aspectRatio
 
                         ScrollViewReader { proxy in
-                            ScrollView(zoomScale > 1.02 ? [.vertical, .horizontal] : .vertical, showsIndicators: true) {
+                            ScrollView([.vertical, .horizontal], showsIndicators: true) {
                                 LazyVStack(spacing: 28) {
-                                    ForEach(Array(doc.pages.enumerated()), id: \.element.id) { index, page in
+                                    ForEach(doc.pages) { page in
+                                        let index = doc.pages.firstIndex(where: { $0.id == page.id }) ?? 0
                                         let isCanvasWindow = abs(index - safeIndex) <= 1
 
                                         VStack(spacing: 8) {
@@ -194,7 +203,7 @@ struct NotebookEditorView: View {
                                             .clipShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
                                             .shadow(color: Color.black.opacity(0.12), radius: 8, x: 0, y: 3)
                                             .onAppear {
-                                                // Gently track visible page when scrolling through long notebooks
+                                                // Gently track visible page when scrolling through multi-page notebooks
                                                 if abs(index - currentPageIndex) >= 2 {
                                                     DispatchQueue.main.async {
                                                         currentPageIndex = index
@@ -239,6 +248,7 @@ struct NotebookEditorView: View {
                                 .padding(.vertical, 18)
                                 .padding(.horizontal, 16)
                             }
+                            .scrollBounceBehavior(.basedOnSize)
                             .simultaneousGesture(
                                 MagnificationGesture()
                                     .onChanged { value in
@@ -367,7 +377,7 @@ struct NotebookEditorView: View {
             if clamped < doc.pages.count {
                 canvasController.activePageID = doc.pages[clamped].id
             }
-            store.updateLastViewedPage(documentID: doc.id, pageIndex: clamped)
+            // Do NOT mutate @Observable store.documents here (deferred to onDisappear/onClose)
             publishPaneContext(for: doc, pageIndex: clamped)
         }
         .onChange(of: doc.pages.count) { _, _ in
@@ -689,12 +699,12 @@ struct NotebookEditorView: View {
             }
         } label: {
             if compact {
-                Image(systemName: "wrench.and.screwdriver")
+                Image(systemName: "doc.text")
                     .font(.subheadline.weight(.medium))
                     .frame(width: 26, height: 26)
                     .foregroundStyle((isTranslatingThisPage || isPortalBrowserOpen) ? Color.accentColor : Color.primary)
             } else {
-                Image(systemName: "wrench.and.screwdriver")
+                Image(systemName: "doc.text")
                     .font(.body.weight(.medium))
                     .frame(width: 30, height: 30)
             }
@@ -774,25 +784,7 @@ struct NotebookEditorView: View {
     }
 
     private var undoRedoButtons: some View {
-        HStack(spacing: 2) {
-            Button {
-                canvasController.undo()
-            } label: {
-                Image(systemName: "arrow.uturn.backward")
-                    .frame(width: 26, height: 26)
-            }
-            .disabled(!canvasController.canUndo)
-            .help("Geri Al")
-
-            Button {
-                canvasController.redo()
-            } label: {
-                Image(systemName: "arrow.uturn.forward")
-                    .frame(width: 26, height: 26)
-            }
-            .disabled(!canvasController.canRedo)
-            .help("Yinele")
-        }
+        NotebookUndoRedoButtonsView(controller: canvasController)
     }
 
     @ViewBuilder
@@ -1022,6 +1014,34 @@ struct NotebookEditorView: View {
             } else if deletedIndex < currentPageIndex {
                 currentPageIndex = max(currentPageIndex - 1, 0)
             }
+        }
+    }
+}
+
+/// Isolated undo/redo buttons view so `canUndo`/`canRedo` changes after lifting the pencil
+/// never re-evaluate `NotebookEditorView`'s `ScrollView` or disturb zoom/scroll position.
+private struct NotebookUndoRedoButtonsView: View {
+    let controller: NotebookCanvasController
+
+    var body: some View {
+        HStack(spacing: 2) {
+            Button {
+                controller.undo()
+            } label: {
+                Image(systemName: "arrow.uturn.backward")
+                    .frame(width: 26, height: 26)
+            }
+            .disabled(!controller.canUndo)
+            .help("Geri Al")
+
+            Button {
+                controller.redo()
+            } label: {
+                Image(systemName: "arrow.uturn.forward")
+                    .frame(width: 26, height: 26)
+            }
+            .disabled(!controller.canRedo)
+            .help("Yinele")
         }
     }
 }
