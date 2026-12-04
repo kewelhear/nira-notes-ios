@@ -146,7 +146,7 @@ struct SettingsView: View {
                 }
 
                 // MARK: - Connection Test
-                Section("Bağlantı Doğrulama") {
+                Section(header: Text("Bağlantı Doğrulama")) {
                     Button {
                         runConnectionTest()
                     } label: {
