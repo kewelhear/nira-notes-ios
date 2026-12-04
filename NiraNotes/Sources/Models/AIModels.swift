@@ -1,6 +1,21 @@
 import Foundation
 import UIKit
 
+struct GeminiModelInfo: Identifiable, Codable, Hashable, Sendable {
+    /// Model identifier with the `models/` prefix stripped (e.g. `gemini-2.5-flash`).
+    let id: String
+    let displayName: String
+    let version: String?
+    let description: String?
+
+    static let fallbackDefault = GeminiModelInfo(
+        id: "gemini-flash-latest",
+        displayName: "Gemini Flash (Latest)",
+        version: nil,
+        description: "Varsayılan hızlı ve görsel destekli Gemini modeli"
+    )
+}
+
 enum TranslationLanguage: String, Codable, CaseIterable, Identifiable, Hashable, Sendable {
     case turkish = "Türkçe"
     case english = "İngilizce"

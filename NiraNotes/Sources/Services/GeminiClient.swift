@@ -63,6 +63,12 @@ enum GeminiClient {
         let maxOutputTokens: Int?
     }
 
+    private struct APIErrorPayload: Decodable {
+        let code: Int?
+        let message: String?
+        let status: String?
+    }
+
     private struct GenerateContentResponse: Decodable {
         struct Candidate: Decodable {
             struct Content: Decodable {
@@ -75,17 +81,99 @@ enum GeminiClient {
             let finishReason: String?
         }
 
-        struct APIError: Decodable {
-            let code: Int?
-            let message: String?
-            let status: String?
-        }
-
         let candidates: [Candidate]?
-        let error: APIError?
+        let error: APIErrorPayload?
     }
 
-    // MARK: - Public API
+    private struct ModelsListResponse: Decodable {
+        struct RawModel: Decodable {
+            let name: String
+            let version: String?
+            let displayName: String?
+            let description: String?
+            let supportedGenerationMethods: [String]?
+        }
+
+        let models: [RawModel]?
+        let error: APIErrorPayload?
+    }
+
+    // MARK: - Dynamic Model Discovery
+
+    /// Fetches available Gemini models from `/v1beta/models`, filtering for `gemini` models supporting `generateContent`,
+    /// stripped of the `models/` prefix and sorted with newest versions first.
+    static func fetchAvailableModels(apiKey: String) async throws -> [GeminiModelInfo] {
+        let trimmedKey = apiKey.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmedKey.isEmpty else {
+            throw GeminiClientError.missingAPIKey
+        }
+
+        var components = URLComponents(string: "https://generativelanguage.googleapis.com/v1beta/models")
+        components?.queryItems = [
+            URLQueryItem(name: "key", value: trimmedKey),
+            URLQueryItem(name: "pageSize", value: "200")
+        ]
+
+        guard let url = components?.url else {
+            throw GeminiClientError.invalidEndpoint
+        }
+
+        var urlRequest = URLRequest(url: url)
+        urlRequest.httpMethod = "GET"
+        urlRequest.timeoutInterval = 30
+
+        let data: Data
+        let response: URLResponse
+        do {
+            (data, response) = try await URLSession.shared.data(for: urlRequest)
+        } catch {
+            throw GeminiClientError.networkError(error.localizedDescription)
+        }
+
+        guard let httpResponse = response as? HTTPURLResponse else {
+            throw GeminiClientError.networkError("Geçersiz sunucu yanıtı.")
+        }
+
+        let decoded = try? JSONDecoder().decode(ModelsListResponse.self, from: data)
+
+        guard (200...299).contains(httpResponse.statusCode) else {
+            let serverMessage = decoded?.error?.message
+                ?? String(data: data, encoding: .utf8)
+                ?? HTTPURLResponse.localizedString(forStatusCode: httpResponse.statusCode)
+            throw GeminiClientError.httpError(statusCode: httpResponse.statusCode, message: serverMessage)
+        }
+
+        let rawModels = decoded?.models ?? []
+        var seenIDs = Set<String>()
+        var filtered: [GeminiModelInfo] = []
+
+        for raw in rawModels {
+            let methods = raw.supportedGenerationMethods ?? []
+            guard methods.contains("generateContent") else { continue }
+
+            let cleanID = raw.name.hasPrefix("models/")
+                ? String(raw.name.dropFirst("models/".count))
+                : raw.name
+            guard cleanID.localizedCaseInsensitiveContains("gemini") else { continue }
+            guard seenIDs.insert(cleanID).inserted else { continue }
+
+            let display = raw.displayName?.trimmingCharacters(in: .whitespacesAndNewlines)
+            let finalDisplayName = (display?.isEmpty == false) ? display! : cleanID
+
+            filtered.append(
+                GeminiModelInfo(
+                    id: cleanID,
+                    displayName: finalDisplayName,
+                    version: raw.version,
+                    description: raw.description
+                )
+            )
+        }
+
+        return filtered.sorted(by: isNewerModel)
+    }
+
+    // MARK: - Public Generation API
 
     static func testConnection(apiKey: String, model: String) async throws -> String {
         let requestBody = GenerateContentRequest(
@@ -121,7 +209,6 @@ enum GeminiClient {
 
         var contents: [ContentPayload] = []
 
-        // Include recent text history (up to last 10 turns) to keep requests fast and focused
         for msg in history.suffix(10) {
             let role = msg.role == .user ? "user" : "model"
             contents.append(
@@ -223,9 +310,13 @@ enum GeminiClient {
             throw GeminiClientError.missingAPIKey
         }
 
-        let trimmedModel = model.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmedModel.isEmpty,
-              let encodedModel = trimmedModel.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed),
+        let rawModel = model.trimmingCharacters(in: .whitespacesAndNewlines)
+        let cleanModel = rawModel.hasPrefix("models/")
+            ? String(rawModel.dropFirst("models/".count))
+            : rawModel
+
+        guard !cleanModel.isEmpty,
+              let encodedModel = cleanModel.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed),
               let url = URL(string: "https://generativelanguage.googleapis.com/v1beta/models/\(encodedModel):generateContent") else {
             throw GeminiClientError.invalidEndpoint
         }
@@ -271,6 +362,79 @@ enum GeminiClient {
         }
 
         return text
+    }
+
+    // MARK: - Model Sorting (Newest Versions First)
+
+    private static func isNewerModel(_ lhs: GeminiModelInfo, _ rhs: GeminiModelInfo) -> Bool {
+        let lhsRank = modelSortRank(lhs.id)
+        let rhsRank = modelSortRank(rhs.id)
+
+        if lhsRank.major != rhsRank.major { return lhsRank.major > rhsRank.major }
+        if lhsRank.minor != rhsRank.minor { return lhsRank.minor > rhsRank.minor }
+        if lhsRank.isLatestAlias != rhsRank.isLatestAlias { return lhsRank.isLatestAlias && !rhsRank.isLatestAlias }
+        if lhsRank.stabilityTier != rhsRank.stabilityTier { return lhsRank.stabilityTier > rhsRank.stabilityTier }
+        if lhsRank.familyTier != rhsRank.familyTier { return lhsRank.familyTier > rhsRank.familyTier }
+        return lhs.displayName.localizedStandardCompare(rhs.displayName) == .orderedAscending
+    }
+
+    private struct ModelSortRank {
+        let major: Int
+        let minor: Int
+        let isLatestAlias: Bool
+        let stabilityTier: Int
+        let familyTier: Int
+    }
+
+    private static func modelSortRank(_ id: String) -> ModelSortRank {
+        let lower = id.lowercased()
+        let isLatest = lower.hasSuffix("-latest") || lower == "gemini-flash-latest" || lower == "gemini-pro-latest"
+
+        // Extract version number like "2.5", "2.0", "3.0", "1.5" from tokens
+        var major = 0
+        var minor = 0
+        let tokens = lower.split(separator: "-")
+        for token in tokens {
+            let parts = token.split(separator: ".")
+            if parts.count == 2, let m = Int(parts[0]), let n = Int(parts[1]) {
+                major = m
+                minor = n
+                break
+            } else if parts.count == 1, let m = Int(parts[0]), m >= 1 && m <= 20 {
+                major = m
+                minor = 0
+                break
+            }
+        }
+
+        // Keep floating "-latest" aliases (e.g. gemini-flash-latest) right at the top
+        if major == 0 && isLatest {
+            major = 999
+        }
+
+        let stabilityTier: Int
+        if lower.contains("exp") || lower.contains("preview") || lower.contains("thinking") {
+            stabilityTier = 1
+        } else {
+            stabilityTier = 2
+        }
+
+        let familyTier: Int
+        if lower.contains("flash") && !lower.contains("lite") {
+            familyTier = 3
+        } else if lower.contains("pro") {
+            familyTier = 2
+        } else {
+            familyTier = 1
+        }
+
+        return ModelSortRank(
+            major: major,
+            minor: minor,
+            isLatestAlias: isLatest,
+            stabilityTier: stabilityTier,
+            familyTier: familyTier
+        )
     }
 
     // MARK: - Image Preparation
