@@ -63,7 +63,7 @@ final class PDFEditorController {
 }
 
 @MainActor
-final class PDFAnnotationCoordinator: NSObject, PDFPageOverlayViewProvider, PKCanvasViewDelegate {
+final class PDFAnnotationCoordinator: NSObject, @preconcurrency PDFPageOverlayViewProvider, PKCanvasViewDelegate {
     let documentID: UUID
     let store: LibraryStore
     let controller: PDFEditorController

@@ -167,10 +167,10 @@ struct SettingsView: View {
                     if let testResultMessage {
                         HStack(alignment: .top, spacing: 8) {
                             Image(systemName: testResultSucceeded ? "checkmark.circle.fill" : "xmark.octagon.fill")
-                                .foregroundStyle(testResultSucceeded ? .green : .red)
+                                .foregroundStyle(testResultSucceeded ? Color.green : Color.red)
                             Text(testResultMessage)
                                 .font(.caption)
-                                .foregroundStyle(testResultSucceeded ? .primary : .red)
+                                .foregroundStyle(testResultSucceeded ? Color.primary : Color.red)
                         }
                         .padding(.vertical, 2)
                     }
