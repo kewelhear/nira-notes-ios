@@ -602,23 +602,67 @@ final class LibraryStore {
         return drawing
     }
 
+    /// Scales a canonical 1x drawing up into a supersampled `PKCanvasView` coordinate space (e.g. 2.5x),
+    /// with a defensive bounds check so already-scaled drawings are never double-scaled.
+    nonisolated static func toSupersampledDrawing(
+        _ drawing: PKDrawing,
+        pageSize: CGSize,
+        multiplier: CGFloat
+    ) -> PKDrawing {
+        guard !drawing.strokes.isEmpty, abs(multiplier - 1.0) > 0.01 else { return drawing }
+        let b = drawing.bounds
+        // Safety guard: if strokes already extend far past canonical page bounds, avoid double-scaling
+        if pageSize.width > 10 && pageSize.height > 10 &&
+            (b.maxX > pageSize.width * 1.45 || b.maxY > pageSize.height * 1.45) {
+            return drawing
+        }
+        return drawing.transformed(using: CGAffineTransform(scaleX: multiplier, y: multiplier))
+    }
+
+    /// Ensures a persisted drawing fits canonical 1x `pageSize` bounds for PDF export and snapshots.
+    nonisolated static func normalizedCanonicalDrawing(
+        _ drawing: PKDrawing,
+        forPageSize pageSize: CGSize,
+        supersampleMultiplier: CGFloat = 2.5
+    ) -> PKDrawing {
+        guard !drawing.strokes.isEmpty,
+              pageSize.width > 10,
+              pageSize.height > 10 else {
+            return drawing
+        }
+        let b = drawing.bounds
+        if b.maxX > pageSize.width * 1.45 || b.maxY > pageSize.height * 1.45 {
+            let inv = 1.0 / max(supersampleMultiplier, 0.01)
+            return drawing.transformed(using: CGAffineTransform(scaleX: inv, y: inv))
+        }
+        return drawing
+    }
+
     func loadNotebookDrawing(documentID: UUID, pageID: UUID) -> PKDrawing {
         Self.readDrawing(at: notebookDrawingURL(documentID: documentID, pageID: pageID))
     }
 
-    /// Persists a notebook page's `PKDrawing` silently without mutating `@Observable documents`
-    /// so SwiftUI's `ScrollView` and active zoom/scroll offset are NEVER reset when lifting the pencil.
+    /// Persists a notebook page's `PKDrawing` silently in canonical 1x coordinates on a background queue
+    /// so SwiftUI's scroll/zoom state is NEVER disturbed and all exports/legacy drawings stay 100% compatible.
     func saveNotebookDrawing(
         _ drawing: PKDrawing,
         documentID: UUID,
         pageID: UUID,
+        canvasScale: CGFloat = 1.0,
         synchronous: Bool = false
     ) {
         let dir = notebookPagesDirectoryURL(for: documentID)
         let url = notebookDrawingURL(documentID: documentID, pageID: pageID)
-        let data = drawing.dataRepresentation()
 
         let writeBlock = {
+            let canonical: PKDrawing
+            if abs(canvasScale - 1.0) > 0.01 && !drawing.strokes.isEmpty {
+                let inv = 1.0 / max(canvasScale, 0.01)
+                canonical = drawing.transformed(using: CGAffineTransform(scaleX: inv, y: inv))
+            } else {
+                canonical = drawing
+            }
+            let data = canonical.dataRepresentation()
             let fm = FileManager.default
             try? fm.createDirectory(at: dir, withIntermediateDirectories: true)
             try? data.write(to: url, options: [.atomic])
@@ -641,18 +685,18 @@ final class LibraryStore {
         return drawing
     }
 
-    /// Persists a PDF page's `PKDrawing` silently without mutating `@Observable documents`
+    /// Persists a PDF page's `PKDrawing` silently in canonical 1x coordinates on a background queue
     /// so zoom level and scroll offset remain completely untouched while writing.
     func savePDFAnnotation(
         _ drawing: PKDrawing,
         documentID: UUID,
         pageIndex: Int,
+        canvasScale: CGFloat = 1.0,
         synchronous: Bool = false
     ) {
         let dir = pdfAnnotationsDirectoryURL(for: documentID)
         let url = pdfAnnotationURL(documentID: documentID, pageIndex: pageIndex)
         let isEmpty = drawing.strokes.isEmpty
-        let data = isEmpty ? nil : drawing.dataRepresentation()
 
         let writeBlock = {
             let fm = FileManager.default
@@ -661,7 +705,15 @@ final class LibraryStore {
                 if fm.fileExists(atPath: url.path) {
                     try? fm.removeItem(at: url)
                 }
-            } else if let data {
+            } else {
+                let canonical: PKDrawing
+                if abs(canvasScale - 1.0) > 0.01 {
+                    let inv = 1.0 / max(canvasScale, 0.01)
+                    canonical = drawing.transformed(using: CGAffineTransform(scaleX: inv, y: inv))
+                } else {
+                    canonical = drawing
+                }
+                let data = canonical.dataRepresentation()
                 try? data.write(to: url, options: [.atomic])
             }
         }

@@ -703,10 +703,11 @@ final class DrawHoldGestureMonitor: UIGestureRecognizer, UIGestureRecognizerDele
 
         let screenPt = touch.location(in: canvasView)
         let canvasPt = toCanonicalCanvasPoint(screenPt, in: canvasView)
+        let internalScale = canvasInternalScale(for: canvasView)
 
         if let last = sampledPoints.last {
             let delta = hypot(canvasPt.x - last.x, canvasPt.y - last.y)
-            if delta >= 2.0 {
+            if delta >= 2.0 * internalScale {
                 totalPathLength += delta
                 if sampledPoints.count < 600 {
                     sampledPoints.append(canvasPt)
@@ -718,7 +719,7 @@ final class DrawHoldGestureMonitor: UIGestureRecognizer, UIGestureRecognizerDele
 
         if holdTriggered {
             // If user resumes drawing far from hold point, cancel snap preview and allow normal freehand
-            if driftFromAnchor > cancelPreviewRadiusPoints {
+            if driftFromAnchor > cancelPreviewRadiusPoints * internalScale {
                 holdTriggered = false
                 stationaryAnchor = screenPt
                 lastMoveTimestamp = CACurrentMediaTime()
@@ -728,11 +729,11 @@ final class DrawHoldGestureMonitor: UIGestureRecognizer, UIGestureRecognizerDele
             return
         }
 
-        if driftFromAnchor > stationaryRadiusPoints {
+        if driftFromAnchor > stationaryRadiusPoints * internalScale {
             // Update timestamp without reallocating DispatchWorkItem during active fluent writing
             stationaryAnchor = screenPt
             lastMoveTimestamp = CACurrentMediaTime()
-            if totalPathLength >= minShapePathLength && holdWorkItem == nil {
+            if totalPathLength >= minShapePathLength * internalScale && holdWorkItem == nil {
                 ensureStillnessTimerScheduled()
             }
         }
@@ -757,8 +758,14 @@ final class DrawHoldGestureMonitor: UIGestureRecognizer, UIGestureRecognizerDele
         state = .failed
     }
 
+    private func canvasInternalScale(for canvasView: PKCanvasView?) -> CGFloat {
+        guard let a = canvasView?.transform.a, a > 0.01 else { return 1.0 }
+        return 1.0 / a
+    }
+
     private func ensureStillnessTimerScheduled() {
-        guard holdWorkItem == nil, totalPathLength >= minShapePathLength else { return }
+        let internalScale = canvasInternalScale(for: canvasView)
+        guard holdWorkItem == nil, totalPathLength >= minShapePathLength * internalScale else { return }
         let now = CACurrentMediaTime()
         let elapsed = now - lastMoveTimestamp
         let remaining = max(holdDuration - elapsed, 0.05)
@@ -952,7 +959,8 @@ final class DrawHoldShapeCoordinator {
             let pts = ShapeSnapEngine.extractPoints(from: lastStroke)
             let laserColor = toolPickerManager?.uiColor(for: .laserPointer)
                 ?? UIColor(red: 0.96, green: 0.16, blue: 0.20, alpha: 1.0)
-            let width = toolPickerManager?.currentWidth ?? 6.0
+            let internalScale: CGFloat = canvasView.transform.a > 0.01 ? (1.0 / canvasView.transform.a) : 1.0
+            let width = (toolPickerManager?.currentWidth ?? 6.0) * internalScale
 
             canvasView.drawing = PKDrawing(strokes: strokes)
             laserOverlay?.emitFadingTrail(

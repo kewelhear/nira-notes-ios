@@ -522,7 +522,7 @@ final class WorkspaceToolPickerManager {
     }
 
     func pkTool(forWidthScale widthScale: CGFloat) -> PKTool {
-        let safeScale = min(max(widthScale, 0.20), 2.5)
+        let safeScale = min(max(widthScale, 0.20), 4.0)
         let alpha = opacity(for: selectedTool)
 
         switch selectedTool {
@@ -556,7 +556,7 @@ final class WorkspaceToolPickerManager {
             return PKInkingTool(inkType, color: baseColor.withAlphaComponent(alpha), width: clamped)
 
         case .eraser:
-            let scaledEraserWidth = min(max(eraserWidth * safeScale, 2.0), 64.0)
+            let scaledEraserWidth = min(max(eraserWidth * safeScale, 2.0), 120.0)
             return PKEraserTool(eraserMode.pkEraserType, width: scaledEraserWidth)
 
         case .lasso:
@@ -585,7 +585,7 @@ final class WorkspaceToolPickerManager {
 
     // MARK: - Canvas Registration & Focus
 
-    func registerCanvas(_ canvas: PKCanvasView, widthScale: CGFloat = 1.0) {
+    func registerCanvas(_ canvas: PKCanvasView, widthScale: CGFloat = NiraCanvasScale.multiplier) {
         cleanupDeadCanvases()
         let key = ObjectIdentifier(canvas)
         if let existing = registeredCanvases[key] {
@@ -622,7 +622,7 @@ final class WorkspaceToolPickerManager {
     func focus(canvas: PKCanvasView, in pane: EditorPaneSlot) {
         let key = ObjectIdentifier(canvas)
         if registeredCanvases[key] == nil {
-            registerCanvas(canvas, widthScale: 1.0)
+            registerCanvas(canvas, widthScale: NiraCanvasScale.multiplier)
         }
 
         if focusedCanvas === canvas && activePane == pane {

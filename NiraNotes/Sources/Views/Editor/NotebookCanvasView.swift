@@ -36,28 +36,11 @@ final class NiraDocumentScrollView: UIScrollView, UIGestureRecognizerDelegate {
     }
 }
 
-/// Updates `contentScaleFactor` and `layer.contentsScale` across `canvasView` and its backing
-/// sublayers after zooming completes so zoomed-in ink stays razor-sharp (Retina up to 6x),
-/// without ever touching `drawing`, `contentOffset`, or `zoomScale`.
-@MainActor
-func applyCanvasRetinaScale(to canvasView: PKCanvasView, zoomScale: CGFloat) {
-    let screenScale = canvasView.window?.screen.scale ?? UIScreen.main.scale
-    let targetScale = min(max(zoomScale * screenScale, screenScale), 6.0)
-    applyScaleRecursively(to: canvasView, scale: targetScale)
-}
-
-@MainActor
-private func applyScaleRecursively(to view: UIView, scale: CGFloat) {
-    if abs(view.contentScaleFactor - scale) > 0.08 {
-        view.contentScaleFactor = scale
-    }
-    if abs(view.layer.contentsScale - scale) > 0.08 {
-        view.layer.contentsScale = scale
-        view.layer.setNeedsDisplay()
-    }
-    for subview in view.subviews {
-        applyScaleRecursively(to: subview, scale: scale)
-    }
+/// Shared internal supersampling scale for `PKCanvasView` across both Notebook and PDF editors.
+/// Each `PKCanvasView` runs at `pageSize * 2.5` bounds scaled down by `1 / 2.5` via `transform`
+/// so PencilKit's Metal renderer always rasterizes razor-sharp Retina ink even at 3x–4x zoom.
+enum NiraCanvasScale {
+    static let multiplier: CGFloat = 2.5
 }
 
 @MainActor
@@ -323,13 +306,29 @@ final class NotebookPageSlotView: UIView, PKCanvasViewDelegate {
         if translationOverlayView.frame != rect {
             translationOverlayView.frame = rect
         }
-        if canvasView.frame != rect {
-            canvasView.frame = rect
+
+        // 2.5x supersampled PKCanvasView: bounds = pageSize * 2.5, scaled down by 1/2.5 via transform
+        // so PencilKit Metal rasterizes razor-sharp Retina strokes even at 2.5x–4x scroll zoom.
+        let m = NiraCanvasScale.multiplier
+        let hiResSize = CGSize(width: (rect.width * m).rounded(), height: (rect.height * m).rounded())
+        let hiResBounds = CGRect(origin: .zero, size: hiResSize)
+        let targetTransform = CGAffineTransform(scaleX: 1.0 / m, y: 1.0 / m)
+        let targetCenter = CGPoint(x: rect.midX, y: rect.midY)
+
+        if canvasView.transform != targetTransform {
+            canvasView.transform = targetTransform
         }
-        if abs(canvasView.contentSize.width - rect.width) > 0.5
-            || abs(canvasView.contentSize.height - rect.height) > 0.5 {
-            canvasView.contentSize = rect.size
+        if canvasView.bounds != hiResBounds {
+            canvasView.bounds = hiResBounds
         }
+        if canvasView.center != targetCenter {
+            canvasView.center = targetCenter
+        }
+        if abs(canvasView.contentSize.width - hiResSize.width) > 0.5
+            || abs(canvasView.contentSize.height - hiResSize.height) > 0.5 {
+            canvasView.contentSize = hiResSize
+        }
+
         imageLayerController.ensureLayerOrder()
         if let canvasIdx = subviews.firstIndex(of: canvasView),
            let transIdx = subviews.firstIndex(of: translationOverlayView),
@@ -341,6 +340,7 @@ final class NotebookPageSlotView: UIView, PKCanvasViewDelegate {
 
     func applyZoomCrispness(scale: CGFloat) {
         guard !isActivelyDrawing else { return }
+        // PKCanvasView is natively 2.5x supersampled; only update paper template vector draw & translation text.
         let screenScale = window?.screen.scale ?? UIScreen.main.scale
         let targetScale = min(max(scale * screenScale, screenScale), 6.0)
         if abs(paperView.contentScaleFactor - targetScale) > 0.08 {
@@ -348,7 +348,6 @@ final class NotebookPageSlotView: UIView, PKCanvasViewDelegate {
             paperView.layer.contentsScale = targetScale
             paperView.setNeedsDisplay()
         }
-        applyCanvasRetinaScale(to: canvasView, zoomScale: scale)
         translationOverlayView.applyZoomScale(scale)
     }
 
@@ -379,6 +378,7 @@ final class NotebookPageSlotView: UIView, PKCanvasViewDelegate {
         hasUnsavedChanges = false
         pageLoadGeneration += 1
         let expectedGeneration = pageLoadGeneration
+        let targetPageSize = pageSize
 
         isLoadingDrawing = true
         canvasView.drawing = PKDrawing()
@@ -393,14 +393,19 @@ final class NotebookPageSlotView: UIView, PKCanvasViewDelegate {
                 documentID: documentID,
                 metadataURL: store.notebookImagesMetadataURL(documentID: documentID, pageID: pageID),
                 imagesDirectoryURL: store.imagesDirectoryURL(for: documentID),
-                pageCanvasSize: pageSize,
+                pageCanvasSize: targetPageSize,
                 store: store
             )
         }
 
         loadPageTask = Task { [weak self] in
             let loadedDrawing = await Task.detached(priority: .userInitiated) {
-                LibraryStore.readDrawing(at: drawingURL)
+                let raw = LibraryStore.readDrawing(at: drawingURL)
+                return LibraryStore.toSupersampledDrawing(
+                    raw,
+                    pageSize: targetPageSize,
+                    multiplier: NiraCanvasScale.multiplier
+                )
             }.value
 
             guard let self,
@@ -930,7 +935,12 @@ final class NiraNotebookScrollContainerView: UIView, UIScrollViewDelegate {
                 slot.setPencilOnly(pencilOnlyMode)
 
                 slot.onDrawingChanged = { [weak self] pageID, drawing in
-                    self?.store?.saveNotebookDrawing(drawing, documentID: documentID, pageID: pageID)
+                    self?.store?.saveNotebookDrawing(
+                        drawing,
+                        documentID: documentID,
+                        pageID: pageID,
+                        canvasScale: NiraCanvasScale.multiplier
+                    )
                 }
                 slot.onUndoStateChanged = { [weak self] in
                     self?.controller?.refreshUndoState()
@@ -943,7 +953,7 @@ final class NiraNotebookScrollContainerView: UIView, UIScrollViewDelegate {
                 pagesContentView.bringSubviewToFront(addPageButton)
                 mountedSlots[idx] = slot
 
-                toolPickerManager?.registerCanvas(slot.canvasView)
+                toolPickerManager?.registerCanvas(slot.canvasView, widthScale: NiraCanvasScale.multiplier)
                 slot.loadPage(
                     pageIndex: idx,
                     pageID: pid,

@@ -375,8 +375,7 @@ final class PageImageSelectionHUDView: UIView, UIGestureRecognizerDelegate {
     }
 
     func syncOverlayPositions() {
-        guard let attachment = selectedAttachment,
-              let canvasView else {
+        guard let attachment = selectedAttachment else {
             selectionBoxView.isHidden = true
             rotateHandleView.isHidden = true
             rotateStemLayer.isHidden = true
@@ -385,11 +384,10 @@ final class PageImageSelectionHUDView: UIView, UIGestureRecognizerDelegate {
             return
         }
 
-        let zoom = max(canvasView.zoomScale, 0.01)
-        let centerInCanvas = CGPoint(x: attachment.centerX * zoom, y: attachment.centerY * zoom)
-        let centerInHUD = canvasView.convert(centerInCanvas, to: self)
-        let scaledW = attachment.width * zoom
-        let scaledH = attachment.height * zoom
+        // HUD lives directly inside the canonical 1x PageSlotView, so attachment coordinates map 1:1
+        let centerInHUD = CGPoint(x: attachment.centerX, y: attachment.centerY)
+        let scaledW = attachment.width
+        let scaledH = attachment.height
         let angle = attachment.rotationRadians
 
         selectionBoxView.isHidden = false
@@ -474,19 +472,16 @@ final class PageImageSelectionHUDView: UIView, UIGestureRecognizerDelegate {
     // MARK: - Gestures
 
     @objc private func handleBodyPan(_ gesture: UIPanGestureRecognizer) {
-        guard let canvasView, var current = selectedAttachment else { return }
-        let zoom = max(canvasView.zoomScale, 0.01)
+        guard var current = selectedAttachment else { return }
 
         switch gesture.state {
         case .began:
             dragStartAttachment = current
-            let pt = gesture.location(in: canvasView)
-            dragStartCanvasPoint = CGPoint(x: pt.x / zoom, y: pt.y / zoom)
+            dragStartCanvasPoint = gesture.location(in: self)
 
         case .changed:
             guard let start = dragStartAttachment else { return }
-            let pt = gesture.location(in: canvasView)
-            let canvasPt = CGPoint(x: pt.x / zoom, y: pt.y / zoom)
+            let canvasPt = gesture.location(in: self)
             let dx = canvasPt.x - dragStartCanvasPoint.x
             let dy = canvasPt.y - dragStartCanvasPoint.y
 
@@ -508,10 +503,8 @@ final class PageImageSelectionHUDView: UIView, UIGestureRecognizerDelegate {
     }
 
     @objc private func handleCornerResizePan(_ gesture: UIPanGestureRecognizer) {
-        guard let canvasView, var current = selectedAttachment else { return }
-        let zoom = max(canvasView.zoomScale, 0.01)
-        let ptInCanvas = gesture.location(in: canvasView)
-        let canvasPt = CGPoint(x: ptInCanvas.x / zoom, y: ptInCanvas.y / zoom)
+        guard var current = selectedAttachment else { return }
+        let canvasPt = gesture.location(in: self)
 
         switch gesture.state {
         case .began:
@@ -568,10 +561,8 @@ final class PageImageSelectionHUDView: UIView, UIGestureRecognizerDelegate {
     }
 
     @objc private func handleRotateKnobPan(_ gesture: UIPanGestureRecognizer) {
-        guard let canvasView, var current = selectedAttachment else { return }
-        let zoom = max(canvasView.zoomScale, 0.01)
-        let ptInCanvas = gesture.location(in: canvasView)
-        let canvasPt = CGPoint(x: ptInCanvas.x / zoom, y: ptInCanvas.y / zoom)
+        guard var current = selectedAttachment else { return }
+        let canvasPt = gesture.location(in: self)
 
         let angleFromCenter = atan2(canvasPt.y - current.centerY, canvasPt.x - current.centerX)
 
@@ -1002,10 +993,8 @@ final class PageImageLayerController: NSObject, UIGestureRecognizerDelegate {
     // MARK: - Hit Testing & Finger Gestures
 
     @objc private func handleCanvasFingerTap(_ gesture: UITapGestureRecognizer) {
-        guard gesture.state == .ended, let canvasView else { return }
-        let zoom = max(canvasView.zoomScale, 0.01)
-        let pt = gesture.location(in: canvasView)
-        let canvasPt = CGPoint(x: pt.x / zoom, y: pt.y / zoom)
+        guard gesture.state == .ended, let hostView else { return }
+        let canvasPt = gesture.location(in: hostView)
 
         if let hit = hitTestAttachment(at: canvasPt) {
             selectAttachment(hit.id)
@@ -1015,10 +1004,8 @@ final class PageImageLayerController: NSObject, UIGestureRecognizerDelegate {
     }
 
     @objc private func handleCanvasLongPress(_ gesture: UILongPressGestureRecognizer) {
-        guard gesture.state == .began, let canvasView else { return }
-        let zoom = max(canvasView.zoomScale, 0.01)
-        let pt = gesture.location(in: canvasView)
-        let canvasPt = CGPoint(x: pt.x / zoom, y: pt.y / zoom)
+        guard gesture.state == .began, let hostView else { return }
+        let canvasPt = gesture.location(in: hostView)
 
         guard let hit = hitTestAttachment(at: canvasPt) else { return }
         selectAttachment(hit.id)
@@ -1026,7 +1013,7 @@ final class PageImageLayerController: NSObject, UIGestureRecognizerDelegate {
         let haptic = UIImpactFeedbackGenerator(style: .medium)
         haptic.impactOccurred()
 
-        presentContextActions(for: hit, sourcePointInCanvas: pt, canvasView: canvasView)
+        presentContextActions(for: hit, sourcePointInHost: canvasPt, hostView: hostView)
     }
 
     private func hitTestAttachment(at canvasPoint: CGPoint) -> PageImageAttachment? {
@@ -1047,8 +1034,8 @@ final class PageImageLayerController: NSObject, UIGestureRecognizerDelegate {
 
     private func presentContextActions(
         for attachment: PageImageAttachment,
-        sourcePointInCanvas: CGPoint,
-        canvasView: PKCanvasView
+        sourcePointInHost: CGPoint,
+        hostView: UIView
     ) {
         guard let presenter = findTopViewController(from: hostView) else { return }
         let alert = UIAlertController(title: "Görsel İşlemleri", message: nil, preferredStyle: .actionSheet)
@@ -1064,8 +1051,8 @@ final class PageImageLayerController: NSObject, UIGestureRecognizerDelegate {
         alert.addAction(UIAlertAction(title: "Vazgeç", style: .cancel))
 
         if let popover = alert.popoverPresentationController {
-            popover.sourceView = canvasView
-            popover.sourceRect = CGRect(origin: sourcePointInCanvas, size: CGSize(width: 1, height: 1))
+            popover.sourceView = hostView
+            popover.sourceRect = CGRect(origin: sourcePointInHost, size: CGSize(width: 1, height: 1))
         }
         presenter.present(alert, animated: true)
     }

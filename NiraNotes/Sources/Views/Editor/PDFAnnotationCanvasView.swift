@@ -334,13 +334,29 @@ final class PDFPageSlotView: UIView, PKCanvasViewDelegate {
         if translationOverlayView.frame != rect {
             translationOverlayView.frame = rect
         }
-        if canvasView.frame != rect {
-            canvasView.frame = rect
+
+        // 2.5x supersampled PKCanvasView: bounds = pageSize * 2.5, scaled down by 1/2.5 via transform
+        // so PencilKit Metal rasterizes razor-sharp Retina ink even at 2.5x–4x scroll zoom.
+        let m = NiraCanvasScale.multiplier
+        let hiResSize = CGSize(width: (rect.width * m).rounded(), height: (rect.height * m).rounded())
+        let hiResBounds = CGRect(origin: .zero, size: hiResSize)
+        let targetTransform = CGAffineTransform(scaleX: 1.0 / m, y: 1.0 / m)
+        let targetCenter = CGPoint(x: rect.midX, y: rect.midY)
+
+        if canvasView.transform != targetTransform {
+            canvasView.transform = targetTransform
         }
-        if abs(canvasView.contentSize.width - rect.width) > 0.5
-            || abs(canvasView.contentSize.height - rect.height) > 0.5 {
-            canvasView.contentSize = rect.size
+        if canvasView.bounds != hiResBounds {
+            canvasView.bounds = hiResBounds
         }
+        if canvasView.center != targetCenter {
+            canvasView.center = targetCenter
+        }
+        if abs(canvasView.contentSize.width - hiResSize.width) > 0.5
+            || abs(canvasView.contentSize.height - hiResSize.height) > 0.5 {
+            canvasView.contentSize = hiResSize
+        }
+
         imageLayerController.ensureLayerOrder()
         if let canvasIdx = subviews.firstIndex(of: canvasView),
            let transIdx = subviews.firstIndex(of: translationOverlayView),
@@ -352,8 +368,8 @@ final class PDFPageSlotView: UIView, PKCanvasViewDelegate {
 
     func applyZoomCrispness(scale: CGFloat) {
         guard !isActivelyDrawing else { return }
-        // CATiledLayer on pdfPageView re-renders crisp vector tiles natively; scale PKCanvasView layers up to 6x Retina.
-        applyCanvasRetinaScale(to: canvasView, zoomScale: scale)
+        // CATiledLayer on pdfPageView and 2.5x supersampled PKCanvasView stay natively crisp;
+        // only update translation overlay labels.
         translationOverlayView.applyZoomScale(scale)
     }
 
@@ -412,7 +428,12 @@ final class PDFPageSlotView: UIView, PKCanvasViewDelegate {
         let annotationURL = store.pdfAnnotationURL(documentID: documentID, pageIndex: pageIndex)
         loadPageTask = Task { [weak self] in
             let savedDrawing = await Task.detached(priority: .userInitiated) {
-                LibraryStore.readDrawing(at: annotationURL)
+                let raw = LibraryStore.readDrawing(at: annotationURL)
+                return LibraryStore.toSupersampledDrawing(
+                    raw,
+                    pageSize: canvasSize,
+                    multiplier: NiraCanvasScale.multiplier
+                )
             }.value
 
             guard let self,
@@ -871,7 +892,12 @@ final class NiraPDFScrollContainerView: UIView, UIScrollViewDelegate {
                 slot.setPencilOnly(pencilOnlyMode)
 
                 slot.onDrawingChanged = { [weak self] pageIdx, drawing in
-                    self?.store?.savePDFAnnotation(drawing, documentID: documentID, pageIndex: pageIdx)
+                    self?.store?.savePDFAnnotation(
+                        drawing,
+                        documentID: documentID,
+                        pageIndex: pageIdx,
+                        canvasScale: NiraCanvasScale.multiplier
+                    )
                 }
                 slot.onUndoStateChanged = { [weak self] in
                     self?.controller?.refreshUndoState()
@@ -883,7 +909,7 @@ final class NiraPDFScrollContainerView: UIView, UIScrollViewDelegate {
                 pagesContentView.addSubview(slot)
                 mountedSlots[idx] = slot
 
-                toolPickerManager?.registerCanvas(slot.canvasView, widthScale: 1.0)
+                toolPickerManager?.registerCanvas(slot.canvasView, widthScale: NiraCanvasScale.multiplier)
                 slot.loadPage(
                     pageIndex: idx,
                     pdfPage: pdfPage,

@@ -127,8 +127,13 @@ enum PDFExporter {
 
                     // 3. High-resolution PencilKit ink strokes matching paper light appearance
                     if let data = try? Data(contentsOf: item.drawingURL),
-                       let drawing = try? PKDrawing(data: data),
-                       !drawing.strokes.isEmpty {
+                       let rawDrawing = try? PKDrawing(data: data),
+                       !rawDrawing.strokes.isEmpty {
+                        let drawing = LibraryStore.normalizedCanonicalDrawing(
+                            rawDrawing,
+                            forPageSize: pageSize,
+                            supersampleMultiplier: NiraCanvasScale.multiplier
+                        )
                         var inkImage: UIImage?
                         inkTraits.performAsCurrent {
                             inkImage = drawing.image(from: pageBounds, scale: 3.0)
@@ -202,8 +207,13 @@ enum PDFExporter {
                     let drawingURL = annotationsDirectoryURL
                         .appendingPathComponent("page_\(pageIndex).drawing")
                     if let data = try? Data(contentsOf: drawingURL),
-                       let drawing = try? PKDrawing(data: data),
-                       !drawing.strokes.isEmpty {
+                       let rawDrawing = try? PKDrawing(data: data),
+                       !rawDrawing.strokes.isEmpty {
+                        let drawing = LibraryStore.normalizedCanonicalDrawing(
+                            rawDrawing,
+                            forPageSize: canonicalSize,
+                            supersampleMultiplier: NiraCanvasScale.multiplier
+                        )
                         let canonicalRect = CGRect(origin: .zero, size: canonicalSize)
                         var inkImage: UIImage?
                         lightTraits.performAsCurrent {

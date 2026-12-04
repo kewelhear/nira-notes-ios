@@ -47,8 +47,13 @@ enum PageSnapshotRenderer {
                 )
 
                 if let data = try? Data(contentsOf: drawingURL),
-                   let drawing = try? PKDrawing(data: data),
-                   !drawing.strokes.isEmpty {
+                   let rawDrawing = try? PKDrawing(data: data),
+                   !rawDrawing.strokes.isEmpty {
+                    let drawing = LibraryStore.normalizedCanonicalDrawing(
+                        rawDrawing,
+                        forPageSize: pageSize,
+                        supersampleMultiplier: NiraCanvasScale.multiplier
+                    )
                     var inkImage: UIImage?
                     inkTraits.performAsCurrent {
                         inkImage = drawing.image(from: pageRect, scale: scale)
@@ -118,8 +123,13 @@ enum PageSnapshotRenderer {
                 )
 
                 if let data = try? Data(contentsOf: drawingURL),
-                   let drawing = try? PKDrawing(data: data),
-                   !drawing.strokes.isEmpty {
+                   let rawDrawing = try? PKDrawing(data: data),
+                   !rawDrawing.strokes.isEmpty {
+                    let drawing = LibraryStore.normalizedCanonicalDrawing(
+                        rawDrawing,
+                        forPageSize: canonicalSize,
+                        supersampleMultiplier: NiraCanvasScale.multiplier
+                    )
                     let canonicalRect = CGRect(origin: .zero, size: canonicalSize)
                     var inkImage: UIImage?
                     lightTraits.performAsCurrent {
