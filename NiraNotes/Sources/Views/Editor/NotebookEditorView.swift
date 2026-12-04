@@ -4,18 +4,31 @@ import SwiftUI
 struct NotebookEditorView: View {
     let documentID: UUID
     @Bindable var store: LibraryStore
+    let paneSlot: EditorPaneSlot
+    let isSplitMode: Bool
+    @Bindable var toolPickerManager: WorkspaceToolPickerManager
     let onClose: () -> Void
+    let onToggleSplitView: () -> Void
+    var onSwitchDocument: (() -> Void)? = nil
+    var onClosePane: (() -> Void)? = nil
 
     @State private var currentPageIndex: Int = 0
-    @State private var isToolPickerVisible: Bool = true
     @State private var showPageNavigator: Bool = false
     @State private var showClearConfirmation: Bool = false
     @State private var showRenameAlert: Bool = false
     @State private var renameText: String = ""
     @State private var canvasController = NotebookCanvasController()
 
+    @State private var isExportingPDF: Bool = false
+    @State private var exportedPDFItem: ExportedPDFItem?
+    @State private var exportErrorMessage: String?
+
     private var document: NoteDocument? {
         store.document(for: documentID)
+    }
+
+    private var isActivePane: Bool {
+        toolPickerManager.activePane == paneSlot
     }
 
     var body: some View {
@@ -46,27 +59,38 @@ struct NotebookEditorView: View {
         let safeIndex = min(max(currentPageIndex, 0), max(doc.pages.count - 1, 0))
         let currentPage = doc.pages[safeIndex]
 
-        VStack(spacing: 0) {
-            topToolbar(doc: doc, safeIndex: safeIndex, currentPage: currentPage)
-
-            Divider()
-
-            NotebookCanvasView(
-                pageID: currentPage.id,
-                paperColor: doc.paperColor,
-                paperTemplate: doc.paperTemplate,
-                orientation: doc.pageOrientation,
-                pencilOnlyMode: store.pencilOnlyMode,
-                isToolPickerVisible: isToolPickerVisible,
-                controller: canvasController,
-                loadDrawing: { pageID in
-                    store.loadNotebookDrawing(documentID: doc.id, pageID: pageID)
-                },
-                saveDrawing: { pageID, drawing in
-                    store.saveNotebookDrawing(drawing, documentID: doc.id, pageID: pageID)
+        ZStack {
+            VStack(spacing: 0) {
+                if isSplitMode {
+                    compactSplitToolbar(doc: doc, safeIndex: safeIndex, currentPage: currentPage)
+                } else {
+                    fullTopToolbar(doc: doc, safeIndex: safeIndex, currentPage: currentPage)
                 }
-            )
-            .ignoresSafeArea(.container, edges: .bottom)
+
+                Divider()
+
+                NotebookCanvasView(
+                    pageID: currentPage.id,
+                    paperColor: doc.paperColor,
+                    paperTemplate: doc.paperTemplate,
+                    orientation: doc.pageOrientation,
+                    pencilOnlyMode: store.pencilOnlyMode,
+                    paneSlot: paneSlot,
+                    toolPickerManager: toolPickerManager,
+                    controller: canvasController,
+                    loadDrawing: { pageID in
+                        store.loadNotebookDrawing(documentID: doc.id, pageID: pageID)
+                    },
+                    saveDrawing: { pageID, drawing in
+                        store.saveNotebookDrawing(drawing, documentID: doc.id, pageID: pageID)
+                    }
+                )
+                .ignoresSafeArea(.container, edges: .bottom)
+            }
+
+            if isExportingPDF {
+                exportProgressOverlay
+            }
         }
         .background(Color(uiColor: .systemGroupedBackground))
         .sheet(isPresented: $showPageNavigator) {
@@ -81,6 +105,10 @@ struct NotebookEditorView: View {
                     deletePage(page, in: doc)
                 }
             )
+        }
+        .sheet(item: $exportedPDFItem) { item in
+            ActivityShareSheet(items: [item.url])
+                .ignoresSafeArea()
         }
         .confirmationDialog(
             "Sayfayı Temizle",
@@ -101,14 +129,26 @@ struct NotebookEditorView: View {
             }
             Button("Vazgeç", role: .cancel) {}
         }
+        .alert("PDF Dışa Aktarma Hatası", isPresented: Binding(
+            get: { exportErrorMessage != nil },
+            set: { if !$0 { exportErrorMessage = nil } }
+        )) {
+            Button("Tamam", role: .cancel) {
+                exportErrorMessage = nil
+            }
+        } message: {
+            Text(exportErrorMessage ?? "")
+        }
         .onChange(of: currentPageIndex) { _, newValue in
             store.updateLastViewedPage(documentID: doc.id, pageIndex: newValue)
         }
     }
 
+    // MARK: - Full Single-Pane Toolbar
+
     @ViewBuilder
-    private func topToolbar(doc: NoteDocument, safeIndex: Int, currentPage: NotebookPage) -> some View {
-        HStack(spacing: 12) {
+    private func fullTopToolbar(doc: NoteDocument, safeIndex: Int, currentPage: NotebookPage) -> some View {
+        HStack(spacing: 10) {
             Button {
                 canvasController.saveNow()
                 store.updateLastViewedPage(documentID: doc.id, pageIndex: safeIndex)
@@ -141,93 +181,45 @@ struct NotebookEditorView: View {
             }
             .buttonStyle(.plain)
 
-            Spacer(minLength: 8)
+            Spacer(minLength: 6)
 
-            // Page switcher pill
-            HStack(spacing: 4) {
-                Button {
-                    if safeIndex > 0 {
-                        canvasController.saveNow()
-                        currentPageIndex = safeIndex - 1
-                    }
-                } label: {
-                    Image(systemName: "chevron.left")
-                        .frame(width: 28, height: 28)
-                }
-                .disabled(safeIndex == 0)
+            pageSwitcherPill(doc: doc, safeIndex: safeIndex)
 
-                Button {
-                    canvasController.saveNow()
-                    showPageNavigator = true
-                } label: {
-                    HStack(spacing: 5) {
-                        Image(systemName: "square.grid.2x2")
-                            .font(.caption)
-                        Text("\(safeIndex + 1) / \(doc.pages.count)")
-                            .font(.subheadline.monospacedDigit().weight(.medium))
-                    }
-                    .padding(.horizontal, 8)
-                    .padding(.vertical, 4)
-                }
+            Spacer(minLength: 6)
 
-                Button {
-                    if safeIndex < doc.pages.count - 1 {
-                        canvasController.saveNow()
-                        currentPageIndex = safeIndex + 1
-                    }
-                } label: {
-                    Image(systemName: "chevron.right")
-                        .frame(width: 28, height: 28)
-                }
-                .disabled(safeIndex >= doc.pages.count - 1)
+            undoRedoButtons
 
-                Divider()
-                    .frame(height: 16)
-                    .padding(.horizontal, 2)
-
-                Button {
-                    addNewPage(after: safeIndex)
-                } label: {
-                    Image(systemName: "doc.badge.plus")
-                        .frame(width: 28, height: 28)
-                }
-                .help("Yeni Sayfa Ekle")
+            // Split View Toggle
+            Button {
+                canvasController.saveNow()
+                onToggleSplitView()
+            } label: {
+                Image(systemName: "rectangle.split.2x1")
+                    .font(.body.weight(.medium))
+                    .frame(width: 32, height: 32)
             }
-            .padding(.horizontal, 6)
-            .padding(.vertical, 3)
-            .background(
-                Capsule()
-                    .fill(Color(uiColor: .secondarySystemFill))
-            )
+            .buttonStyle(.bordered)
+            .controlSize(.small)
+            .help("Yan Yana Split View Aç")
 
-            Spacer(minLength: 8)
-
-            // Undo / Redo
-            HStack(spacing: 4) {
-                Button {
-                    canvasController.undo()
-                } label: {
-                    Image(systemName: "arrow.uturn.backward")
-                        .frame(width: 32, height: 32)
-                }
-                .disabled(!canvasController.canUndo)
-                .help("Geri Al")
-
-                Button {
-                    canvasController.redo()
-                } label: {
-                    Image(systemName: "arrow.uturn.forward")
-                        .frame(width: 32, height: 32)
-                }
-                .disabled(!canvasController.canRedo)
-                .help("Yinele")
+            // Export PDF
+            Button {
+                exportAsPDF(doc: doc)
+            } label: {
+                Image(systemName: "square.and.arrow.up")
+                    .font(.body.weight(.medium))
+                    .frame(width: 32, height: 32)
             }
+            .buttonStyle(.bordered)
+            .controlSize(.small)
+            .disabled(isExportingPDF)
+            .help("PDF Olarak Dışa Aktar")
 
             // Pencil-Only quick toggle
             Button {
                 store.pencilOnlyMode.toggle()
             } label: {
-                HStack(spacing: 6) {
+                HStack(spacing: 5) {
                     Image(systemName: store.pencilOnlyMode ? "applepencil.tip" : "hand.draw")
                     Text(store.pencilOnlyMode ? "Sadece Kalem" : "Kalem + Parmak")
                         .font(.caption.weight(.semibold))
@@ -249,62 +241,288 @@ struct NotebookEditorView: View {
 
             // ToolPicker visibility toggle
             Button {
-                isToolPickerVisible.toggle()
+                toolPickerManager.isToolPickerVisible.toggle()
             } label: {
-                Image(systemName: isToolPickerVisible ? "pencil.tip.crop.circle.fill" : "pencil.tip.crop.circle")
-                    .font(.title3)
-                    .foregroundStyle(isToolPickerVisible ? Color.accentColor : .secondary)
+                Image(
+                    systemName: toolPickerManager.isToolPickerVisible
+                        ? "pencil.tip.crop.circle.fill"
+                        : "pencil.tip.crop.circle"
+                )
+                .font(.title3)
+                .foregroundStyle(toolPickerManager.isToolPickerVisible ? Color.accentColor : .secondary)
             }
             .buttonStyle(.plain)
             .help("Kalem Araç Çubuğunu Göster/Gizle")
 
-            // More menu
-            Menu {
+            moreMenu(doc: doc, currentPage: currentPage)
+        }
+        .padding(.horizontal, 14)
+        .padding(.vertical, 10)
+        .background(.bar)
+    }
+
+    // MARK: - Compact Split View Pane Toolbar
+
+    @ViewBuilder
+    private func compactSplitToolbar(doc: NoteDocument, safeIndex: Int, currentPage: NotebookPage) -> some View {
+        VStack(spacing: 0) {
+            Rectangle()
+                .fill(isActivePane ? Color.accentColor : Color.clear)
+                .frame(height: 3)
+                .animation(.easeInOut(duration: 0.15), value: isActivePane)
+
+            HStack(spacing: 8) {
                 Button {
-                    canvasController.resetZoom()
+                    canvasController.requestFocus()
+                    onSwitchDocument?()
                 } label: {
-                    Label("Yakınlaştırmayı Sıfırla", systemImage: "arrow.up.left.and.arrow.down.right")
+                    HStack(spacing: 5) {
+                        Image(systemName: doc.paperTemplate.systemImage)
+                            .font(.caption.weight(.semibold))
+                            .foregroundStyle(isActivePane ? Color.accentColor : .secondary)
+                        Text(doc.title)
+                            .font(.subheadline.weight(.semibold))
+                            .lineLimit(1)
+                        Image(systemName: "chevron.down")
+                            .font(.caption2.weight(.semibold))
+                            .foregroundStyle(.secondary)
+                    }
                 }
+                .buttonStyle(.plain)
+
+                Spacer(minLength: 4)
+
+                pageSwitcherPill(doc: doc, safeIndex: safeIndex, compact: true)
+
+                undoRedoButtons
 
                 Button {
-                    store.toggleFavorite(doc.id)
+                    exportAsPDF(doc: doc)
                 } label: {
-                    Label(
-                        doc.isFavorite ? "Favorilerden Çıkar" : "Favorilere Ekle",
-                        systemImage: doc.isFavorite ? "star.slash" : "star"
-                    )
+                    Image(systemName: "square.and.arrow.up")
+                        .font(.subheadline)
+                        .frame(width: 28, height: 28)
                 }
+                .buttonStyle(.plain)
+                .disabled(isExportingPDF)
+                .help("PDF Olarak Dışa Aktar")
 
+                moreMenu(doc: doc, currentPage: currentPage)
+
+                if paneSlot == .secondary, let onClosePane {
+                    Button {
+                        canvasController.saveNow()
+                        onClosePane()
+                    } label: {
+                        Image(systemName: "xmark.circle.fill")
+                            .font(.body)
+                            .foregroundStyle(.secondary)
+                    }
+                    .buttonStyle(.plain)
+                    .help("İkinci Paneli Kapat")
+                }
+            }
+            .padding(.horizontal, 10)
+            .padding(.vertical, 6)
+            .background(Color(uiColor: .secondarySystemBackground))
+            .contentShape(Rectangle())
+            .onTapGesture {
+                canvasController.requestFocus()
+            }
+        }
+    }
+
+    // MARK: - Reusable Subviews
+
+    @ViewBuilder
+    private func pageSwitcherPill(doc: NoteDocument, safeIndex: Int, compact: Bool = false) -> some View {
+        HStack(spacing: compact ? 2 : 4) {
+            Button {
+                canvasController.requestFocus()
+                if safeIndex > 0 {
+                    canvasController.saveNow()
+                    currentPageIndex = safeIndex - 1
+                }
+            } label: {
+                Image(systemName: "chevron.left")
+                    .font(compact ? .caption : .subheadline)
+                    .frame(width: compact ? 24 : 28, height: compact ? 24 : 28)
+            }
+            .disabled(safeIndex == 0)
+
+            Button {
+                canvasController.requestFocus()
+                canvasController.saveNow()
+                showPageNavigator = true
+            } label: {
+                HStack(spacing: 4) {
+                    if !compact {
+                        Image(systemName: "square.grid.2x2")
+                            .font(.caption)
+                    }
+                    Text("\(safeIndex + 1)/\(doc.pages.count)")
+                        .font((compact ? Font.caption : Font.subheadline).monospacedDigit().weight(.medium))
+                }
+                .padding(.horizontal, compact ? 5 : 8)
+                .padding(.vertical, 3)
+            }
+
+            Button {
+                canvasController.requestFocus()
+                if safeIndex < doc.pages.count - 1 {
+                    canvasController.saveNow()
+                    currentPageIndex = safeIndex + 1
+                }
+            } label: {
+                Image(systemName: "chevron.right")
+                    .font(compact ? .caption : .subheadline)
+                    .frame(width: compact ? 24 : 28, height: compact ? 24 : 28)
+            }
+            .disabled(safeIndex >= doc.pages.count - 1)
+
+            Divider()
+                .frame(height: 14)
+                .padding(.horizontal, 2)
+
+            Button {
+                canvasController.requestFocus()
+                addNewPage(after: safeIndex)
+            } label: {
+                Image(systemName: "doc.badge.plus")
+                    .font(compact ? .caption : .subheadline)
+                    .frame(width: compact ? 24 : 28, height: compact ? 24 : 28)
+            }
+            .help("Yeni Sayfa Ekle")
+        }
+        .padding(.horizontal, compact ? 4 : 6)
+        .padding(.vertical, 3)
+        .background(
+            Capsule()
+                .fill(Color(uiColor: .secondarySystemFill))
+        )
+    }
+
+    private var undoRedoButtons: some View {
+        HStack(spacing: 2) {
+            Button {
+                canvasController.undo()
+            } label: {
+                Image(systemName: "arrow.uturn.backward")
+                    .frame(width: 28, height: 28)
+            }
+            .disabled(!canvasController.canUndo)
+            .help("Geri Al")
+
+            Button {
+                canvasController.redo()
+            } label: {
+                Image(systemName: "arrow.uturn.forward")
+                    .frame(width: 28, height: 28)
+            }
+            .disabled(!canvasController.canRedo)
+            .help("Yinele")
+        }
+    }
+
+    @ViewBuilder
+    private func moreMenu(doc: NoteDocument, currentPage: NotebookPage) -> some View {
+        Menu {
+            if isSplitMode, let onSwitchDocument {
                 Button {
-                    renameText = doc.title
-                    showRenameAlert = true
+                    canvasController.saveNow()
+                    onSwitchDocument()
                 } label: {
-                    Label("Yeniden Adlandır", systemImage: "pencil")
+                    Label("Paneldeki Belgeyi Değiştir", systemImage: "doc.on.doc")
                 }
 
                 Divider()
+            }
 
-                Button(role: .destructive) {
-                    showClearConfirmation = true
-                } label: {
-                    Label("Bu Sayfayı Temizle", systemImage: "eraser")
-                }
-
-                if doc.pages.count > 1 {
-                    Button(role: .destructive) {
-                        deletePage(currentPage, in: doc)
-                    } label: {
-                        Label("Bu Sayfayı Sil", systemImage: "trash")
-                    }
-                }
+            Button {
+                exportAsPDF(doc: doc)
             } label: {
-                Image(systemName: "ellipsis.circle")
-                    .font(.title3)
+                Label("PDF Olarak Dışa Aktar", systemImage: "square.and.arrow.up")
+            }
+
+            Button {
+                canvasController.resetZoom()
+            } label: {
+                Label("Yakınlaştırmayı Sıfırla", systemImage: "arrow.up.left.and.arrow.down.right")
+            }
+
+            Button {
+                store.toggleFavorite(doc.id)
+            } label: {
+                Label(
+                    doc.isFavorite ? "Favorilerden Çıkar" : "Favorilere Ekle",
+                    systemImage: doc.isFavorite ? "star.slash" : "star"
+                )
+            }
+
+            Button {
+                renameText = doc.title
+                showRenameAlert = true
+            } label: {
+                Label("Yeniden Adlandır", systemImage: "pencil")
+            }
+
+            Divider()
+
+            Button(role: .destructive) {
+                showClearConfirmation = true
+            } label: {
+                Label("Bu Sayfayı Temizle", systemImage: "eraser")
+            }
+
+            if doc.pages.count > 1 {
+                Button(role: .destructive) {
+                    deletePage(currentPage, in: doc)
+                } label: {
+                    Label("Bu Sayfayı Sil", systemImage: "trash")
+                }
+            }
+        } label: {
+            Image(systemName: "ellipsis.circle")
+                .font(isSplitMode ? .body : .title3)
+        }
+    }
+
+    private var exportProgressOverlay: some View {
+        ZStack {
+            Color.black.opacity(0.22)
+                .ignoresSafeArea()
+
+            VStack(spacing: 12) {
+                ProgressView()
+                    .controlSize(.large)
+                Text("PDF hazırlanıyor...")
+                    .font(.subheadline.weight(.semibold))
+            }
+            .padding(.horizontal, 28)
+            .padding(.vertical, 22)
+            .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
+            .shadow(color: .black.opacity(0.15), radius: 14, x: 0, y: 6)
+        }
+        .transition(.opacity)
+    }
+
+    // MARK: - Actions
+
+    private func exportAsPDF(doc: NoteDocument) {
+        guard !isExportingPDF else { return }
+        canvasController.saveNow()
+        isExportingPDF = true
+
+        Task {
+            do {
+                let url = try await PDFExporter.export(document: doc, store: store)
+                isExportingPDF = false
+                exportedPDFItem = ExportedPDFItem(url: url)
+            } catch {
+                isExportingPDF = false
+                exportErrorMessage = error.localizedDescription
             }
         }
-        .padding(.horizontal, 16)
-        .padding(.vertical, 10)
-        .background(.bar)
     }
 
     private func addNewPage(after index: Int) {

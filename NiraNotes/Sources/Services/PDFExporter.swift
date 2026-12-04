@@ -1,0 +1,232 @@
+import Foundation
+import PDFKit
+import PencilKit
+import UIKit
+
+enum PDFExportError: LocalizedError {
+    case missingSourcePDF
+    case unreadableSourcePDF
+    case emptyDocument
+
+    var errorDescription: String? {
+        switch self {
+        case .missingSourcePDF:
+            return "Kaynak PDF dosyası yerel depolamada bulunamadı."
+        case .unreadableSourcePDF:
+            return "Kaynak PDF belgesi okunamadı."
+        case .emptyDocument:
+            return "Dışa aktarılacak sayfa bulunamadı."
+        }
+    }
+}
+
+enum PDFExporter {
+    /// Exports a Notebook or annotated PDF document to a high-resolution, lossless temporary `.pdf` file.
+    @MainActor
+    static func export(document: NoteDocument, store: LibraryStore) async throws -> URL {
+        let outputURL = makeExportFileURL(for: document.title)
+
+        switch document.kind {
+        case .notebook:
+            guard !document.pages.isEmpty else {
+                throw PDFExportError.emptyDocument
+            }
+
+            let pageURLs: [URL] = document.pages.map { page in
+                store.notebookDrawingURL(documentID: document.id, pageID: page.id)
+            }
+            let title = document.title
+            let paperColor = document.paperColor
+            let paperTemplate = document.paperTemplate
+            let orientation = document.pageOrientation
+
+            try await Task.detached(priority: .userInitiated) {
+                try renderNotebookPDF(
+                    title: title,
+                    paperColor: paperColor,
+                    paperTemplate: paperTemplate,
+                    orientation: orientation,
+                    pageDrawingURLs: pageURLs,
+                    outputURL: outputURL
+                )
+            }.value
+
+            return outputURL
+
+        case .pdf:
+            guard let sourcePDFURL = store.pdfURL(for: document),
+                  FileManager.default.fileExists(atPath: sourcePDFURL.path) else {
+                throw PDFExportError.missingSourcePDF
+            }
+
+            let title = document.title
+            let documentID = document.id
+            let annotationsDir = store.directoryURL(for: documentID)
+                .appendingPathComponent("annotations", isDirectory: true)
+
+            try await Task.detached(priority: .userInitiated) {
+                try renderAnnotatedPDF(
+                    title: title,
+                    sourcePDFURL: sourcePDFURL,
+                    annotationsDirectoryURL: annotationsDir,
+                    outputURL: outputURL
+                )
+            }.value
+
+            return outputURL
+        }
+    }
+
+    // MARK: - Notebook PDF Rendering
+
+    private static func renderNotebookPDF(
+        title: String,
+        paperColor: PaperColor,
+        paperTemplate: PaperTemplate,
+        orientation: PageOrientation,
+        pageDrawingURLs: [URL],
+        outputURL: URL
+    ) throws {
+        let pageSize = orientation.pageSize
+        let pageBounds = CGRect(origin: .zero, size: pageSize)
+        let format = makeRendererFormat(title: title)
+        let renderer = UIGraphicsPDFRenderer(bounds: pageBounds, format: format)
+        let traitStyle: UIUserInterfaceStyle = paperColor.isDark ? .dark : .light
+        let inkTraits = UITraitCollection(userInterfaceStyle: traitStyle)
+
+        try renderer.writePDF(to: outputURL) { context in
+            for drawingURL in pageDrawingURLs {
+                autoreleasepool {
+                    context.beginPage(withBounds: pageBounds, pageInfo: [:])
+
+                    // 1. Vector paper background + template drawn directly into PDF CGContext
+                    PaperTemplateRenderer.draw(
+                        in: context.cgContext,
+                        rect: pageBounds,
+                        pageSize: pageSize,
+                        color: paperColor,
+                        template: paperTemplate
+                    )
+
+                    // 2. High-resolution PencilKit ink strokes matching paper light/dark appearance
+                    if let data = try? Data(contentsOf: drawingURL),
+                       let drawing = try? PKDrawing(data: data),
+                       !drawing.strokes.isEmpty {
+                        var inkImage: UIImage?
+                        inkTraits.performAsCurrent {
+                            inkImage = drawing.image(from: pageBounds, scale: 3.0)
+                        }
+                        inkImage?.draw(in: pageBounds)
+                    }
+                }
+            }
+        }
+    }
+
+    // MARK: - Annotated PDF Rendering
+
+    private static func renderAnnotatedPDF(
+        title: String,
+        sourcePDFURL: URL,
+        annotationsDirectoryURL: URL,
+        outputURL: URL
+    ) throws {
+        guard let pdfDocument = PDFDocument(url: sourcePDFURL) else {
+            throw PDFExportError.unreadableSourcePDF
+        }
+        guard pdfDocument.pageCount > 0 else {
+            throw PDFExportError.emptyDocument
+        }
+
+        let firstBounds = visualPageRect(for: pdfDocument.page(at: 0))
+        let format = makeRendererFormat(title: title)
+        let renderer = UIGraphicsPDFRenderer(bounds: firstBounds, format: format)
+        let lightTraits = UITraitCollection(userInterfaceStyle: .light)
+
+        try renderer.writePDF(to: outputURL) { context in
+            for pageIndex in 0..<pdfDocument.pageCount {
+                autoreleasepool {
+                    guard let page = pdfDocument.page(at: pageIndex) else { return }
+
+                    // Preserve exact visual size and orientation (including rotated/mixed-size pages)
+                    let pageRect = visualPageRect(for: page)
+                    context.beginPage(withBounds: pageRect, pageInfo: [:])
+
+                    let cgContext = context.cgContext
+
+                    // White page base
+                    cgContext.saveGState()
+                    cgContext.setFillColor(UIColor.white.cgColor)
+                    cgContext.fill(pageRect)
+                    cgContext.restoreGState()
+
+                    // 1. Draw original PDF page vector content losslessly (preserving rotation & cropBox)
+                    cgContext.saveGState()
+                    cgContext.translateBy(x: 0, y: pageRect.height)
+                    cgContext.scaleBy(x: 1.0, y: -1.0)
+                    page.draw(with: .cropBox, to: cgContext)
+                    cgContext.restoreGState()
+
+                    // 2. Overlay PencilKit annotation strokes in exact 1:1 visual page coordinates
+                    let drawingURL = annotationsDirectoryURL
+                        .appendingPathComponent("page_\(pageIndex).drawing")
+                    if let data = try? Data(contentsOf: drawingURL),
+                       let drawing = try? PKDrawing(data: data),
+                       !drawing.strokes.isEmpty {
+                        var inkImage: UIImage?
+                        lightTraits.performAsCurrent {
+                            inkImage = drawing.image(from: pageRect, scale: 3.0)
+                        }
+                        inkImage?.draw(in: pageRect)
+                    }
+                }
+            }
+        }
+    }
+
+    // MARK: - Helpers
+
+    private static func visualPageRect(for page: PDFPage?) -> CGRect {
+        guard let page else {
+            return CGRect(origin: .zero, size: PageOrientation.portrait.pageSize)
+        }
+        let cropBox = page.bounds(for: .cropBox)
+        let normalizedRotation = ((page.rotation % 360) + 360) % 360
+        let visualSize: CGSize
+        if normalizedRotation == 90 || normalizedRotation == 270 {
+            visualSize = CGSize(width: cropBox.height, height: cropBox.width)
+        } else {
+            visualSize = CGSize(width: cropBox.width, height: cropBox.height)
+        }
+        return CGRect(origin: .zero, size: visualSize)
+    }
+
+    private static func makeRendererFormat(title: String) -> UIGraphicsPDFRendererFormat {
+        let format = UIGraphicsPDFRendererFormat()
+        format.documentInfo = [
+            kCGPDFContextTitle as String: title,
+            kCGPDFContextCreator as String: "Nira Notes",
+            kCGPDFContextAuthor as String: "Nira Notes"
+        ]
+        return format
+    }
+
+    private static func makeExportFileURL(for rawTitle: String) -> URL {
+        let exportsDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("NiraExports", isDirectory: true)
+        try? FileManager.default.createDirectory(at: exportsDir, withIntermediateDirectories: true)
+
+        let invalidCharacters = CharacterSet(charactersIn: "/:\\?%*|\"<>")
+        let cleaned = rawTitle
+            .components(separatedBy: invalidCharacters)
+            .joined(separator: "_")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        let fileName = (cleaned.isEmpty ? "Nira_Notes" : cleaned) + ".pdf"
+        let targetURL = exportsDir.appendingPathComponent(fileName)
+
+        if FileManager.default.fileExists(atPath: targetURL.path) {
+            try? FileManager.default.removeItem(at: targetURL)
+        }
+        return targetURL
+    }
+}

@@ -43,6 +43,10 @@ final class PDFEditorController {
         coordinator?.resetZoom()
     }
 
+    func requestFocus() {
+        coordinator?.requestFocus()
+    }
+
     func toggleDisplayMode() {
         isContinuousScroll.toggle()
         coordinator?.applyDisplayMode(continuous: isContinuousScroll)
@@ -58,7 +62,8 @@ final class PDFAnnotationCoordinator: NSObject, PDFPageOverlayViewProvider, PKCa
     let documentID: UUID
     let store: LibraryStore
     let controller: PDFEditorController
-    let toolPicker = PKToolPicker()
+    let toolPickerManager: WorkspaceToolPickerManager
+    var paneSlot: EditorPaneSlot
 
     weak var pdfView: PDFView?
 
@@ -70,24 +75,24 @@ final class PDFAnnotationCoordinator: NSObject, PDFPageOverlayViewProvider, PKCa
         }
     }
 
-    var isToolPickerVisible: Bool = true {
-        didSet {
-            if oldValue != isToolPickerVisible {
-                updateToolPickerVisibility()
-            }
-        }
-    }
-
     private var pageToCanvas: [PDFPage: PKCanvasView] = [:]
     private var canvasToPageIndex: [ObjectIdentifier: Int] = [:]
     private weak var activeCanvas: PKCanvasView?
     private var isApplyingLoadedDrawing = false
     private var pageChangedObserver: NSObjectProtocol?
 
-    init(documentID: UUID, store: LibraryStore, controller: PDFEditorController) {
+    init(
+        documentID: UUID,
+        store: LibraryStore,
+        controller: PDFEditorController,
+        paneSlot: EditorPaneSlot,
+        toolPickerManager: WorkspaceToolPickerManager
+    ) {
         self.documentID = documentID
         self.store = store
         self.controller = controller
+        self.paneSlot = paneSlot
+        self.toolPickerManager = toolPickerManager
         super.init()
     }
 
@@ -100,6 +105,11 @@ final class PDFAnnotationCoordinator: NSObject, PDFPageOverlayViewProvider, PKCa
         pdfView.displayMode = controller.isContinuousScroll ? .singlePageContinuous : .singlePage
         pdfView.usePageViewController(false)
         pdfView.backgroundColor = UIColor.systemGroupedBackground
+
+        let focusRecognizer = PassiveFocusGestureRecognizer { [weak self] in
+            self?.requestFocus()
+        }
+        pdfView.addGestureRecognizer(focusRecognizer)
 
         if let pdfDocument = PDFDocument(url: pdfURL) {
             pdfView.document = pdfDocument
@@ -130,12 +140,21 @@ final class PDFAnnotationCoordinator: NSObject, PDFPageOverlayViewProvider, PKCa
             pageChangedObserver = nil
         }
         for canvas in pageToCanvas.values {
-            toolPicker.setVisible(false, forFirstResponder: canvas)
-            toolPicker.removeObserver(canvas)
+            toolPickerManager.unregisterCanvas(canvas)
         }
         pageToCanvas.removeAll()
         canvasToPageIndex.removeAll()
         activeCanvas = nil
+    }
+
+    func requestFocus() {
+        if let target = currentFocusedCanvas() {
+            activeCanvas = target
+            toolPickerManager.focus(canvas: target, in: paneSlot)
+            refreshUndoState()
+        } else {
+            toolPickerManager.activePane = paneSlot
+        }
     }
 
     // MARK: - PDFPageOverlayViewProvider
@@ -154,6 +173,14 @@ final class PDFAnnotationCoordinator: NSObject, PDFPageOverlayViewProvider, PKCa
         canvas.overrideUserInterfaceStyle = .light
         canvas.delegate = self
 
+        let focusRecognizer = PassiveFocusGestureRecognizer { [weak self, weak canvas] in
+            guard let self, let canvas else { return }
+            self.activeCanvas = canvas
+            self.toolPickerManager.focus(canvas: canvas, in: self.paneSlot)
+            self.refreshUndoState()
+        }
+        canvas.addGestureRecognizer(focusRecognizer)
+
         isApplyingLoadedDrawing = true
         canvas.drawing = store.loadPDFAnnotation(documentID: documentID, pageIndex: pageIndex)
         canvas.undoManager?.removeAllActions()
@@ -167,18 +194,21 @@ final class PDFAnnotationCoordinator: NSObject, PDFPageOverlayViewProvider, PKCa
     func pdfView(_ pdfView: PDFView, willDisplayOverlayView overlayView: UIView, for page: PDFPage) {
         guard let canvas = overlayView as? PKCanvasView else { return }
         canvas.drawingPolicy = pencilOnlyMode ? .pencilOnly : .anyInput
-        toolPicker.addObserver(canvas)
-        canvas.tool = toolPicker.selectedTool
+        toolPickerManager.registerCanvas(canvas)
 
         if page == pdfView.currentPage || activeCanvas == nil {
-            activateCanvas(canvas)
+            activeCanvas = canvas
+            refreshUndoState()
+            if toolPickerManager.activePane == paneSlot {
+                toolPickerManager.focus(canvas: canvas, in: paneSlot)
+            }
         }
     }
 
     func pdfView(_ pdfView: PDFView, willEndDisplayingOverlayView overlayView: UIView, for page: PDFPage) {
         guard let canvas = overlayView as? PKCanvasView else { return }
         saveDrawing(for: canvas)
-        toolPicker.removeObserver(canvas)
+        toolPickerManager.unregisterCanvas(canvas)
         canvasToPageIndex.removeValue(forKey: ObjectIdentifier(canvas))
         pageToCanvas.removeValue(forKey: page)
         if activeCanvas === canvas {
@@ -188,6 +218,12 @@ final class PDFAnnotationCoordinator: NSObject, PDFPageOverlayViewProvider, PKCa
     }
 
     // MARK: - PKCanvasViewDelegate
+
+    func canvasViewDidBeginUsingTool(_ canvasView: PKCanvasView) {
+        activeCanvas = canvasView
+        toolPickerManager.focus(canvas: canvasView, in: paneSlot)
+        refreshUndoState()
+    }
 
     func canvasViewDrawingDidChange(_ canvasView: PKCanvasView) {
         guard !isApplyingLoadedDrawing else { return }
@@ -212,11 +248,16 @@ final class PDFAnnotationCoordinator: NSObject, PDFPageOverlayViewProvider, PKCa
         controller.currentPageIndex = index
         store.updateLastViewedPage(documentID: documentID, pageIndex: index)
         if let canvas = pageToCanvas[targetPage] {
-            activateCanvas(canvas)
+            activeCanvas = canvas
+            refreshUndoState()
+            if toolPickerManager.activePane == paneSlot {
+                toolPickerManager.focus(canvas: canvas, in: paneSlot)
+            }
         }
     }
 
     func undoActiveCanvas() {
+        requestFocus()
         currentFocusedCanvas()?.undoManager?.undo()
         if let canvas = currentFocusedCanvas() {
             saveDrawing(for: canvas)
@@ -225,6 +266,7 @@ final class PDFAnnotationCoordinator: NSObject, PDFPageOverlayViewProvider, PKCa
     }
 
     func redoActiveCanvas() {
+        requestFocus()
         currentFocusedCanvas()?.undoManager?.redo()
         if let canvas = currentFocusedCanvas() {
             saveDrawing(for: canvas)
@@ -270,7 +312,11 @@ final class PDFAnnotationCoordinator: NSObject, PDFPageOverlayViewProvider, PKCa
         }
 
         if let canvas = pageToCanvas[currentPage] {
-            activateCanvas(canvas)
+            activeCanvas = canvas
+            refreshUndoState()
+            if toolPickerManager.activePane == paneSlot {
+                toolPickerManager.focus(canvas: canvas, in: paneSlot)
+            }
         }
     }
 
@@ -281,30 +327,10 @@ final class PDFAnnotationCoordinator: NSObject, PDFPageOverlayViewProvider, PKCa
         return activeCanvas
     }
 
-    private func activateCanvas(_ canvas: PKCanvasView) {
-        activeCanvas = canvas
-        updateToolPickerVisibility()
-        refreshUndoState()
-    }
-
     private func applyDrawingPolicyToAllCanvases() {
         let policy: PKCanvasViewDrawingPolicy = pencilOnlyMode ? .pencilOnly : .anyInput
         for canvas in pageToCanvas.values {
             canvas.drawingPolicy = policy
-        }
-    }
-
-    private func updateToolPickerVisibility() {
-        guard let target = currentFocusedCanvas(), target.window != nil else { return }
-        toolPicker.setVisible(isToolPickerVisible, forFirstResponder: target)
-        if isToolPickerVisible {
-            if !target.isFirstResponder {
-                target.becomeFirstResponder()
-            }
-        } else {
-            if target.isFirstResponder {
-                target.resignFirstResponder()
-            }
         }
     }
 
@@ -329,7 +355,8 @@ struct PDFAnnotationCanvasView: UIViewRepresentable {
     let pdfURL: URL
     let initialPageIndex: Int
     let pencilOnlyMode: Bool
-    let isToolPickerVisible: Bool
+    let paneSlot: EditorPaneSlot
+    let toolPickerManager: WorkspaceToolPickerManager
     let store: LibraryStore
     let controller: PDFEditorController
 
@@ -337,7 +364,9 @@ struct PDFAnnotationCanvasView: UIViewRepresentable {
         let coordinator = PDFAnnotationCoordinator(
             documentID: documentID,
             store: store,
-            controller: controller
+            controller: controller,
+            paneSlot: paneSlot,
+            toolPickerManager: toolPickerManager
         )
         controller.coordinator = coordinator
         return coordinator
@@ -346,7 +375,7 @@ struct PDFAnnotationCanvasView: UIViewRepresentable {
     func makeUIView(context: Context) -> PDFView {
         let pdfView = PDFView()
         context.coordinator.pencilOnlyMode = pencilOnlyMode
-        context.coordinator.isToolPickerVisible = isToolPickerVisible
+        context.coordinator.paneSlot = paneSlot
         context.coordinator.attach(
             to: pdfView,
             pdfURL: pdfURL,
@@ -357,7 +386,7 @@ struct PDFAnnotationCanvasView: UIViewRepresentable {
 
     func updateUIView(_ uiView: PDFView, context: Context) {
         context.coordinator.pencilOnlyMode = pencilOnlyMode
-        context.coordinator.isToolPickerVisible = isToolPickerVisible
+        context.coordinator.paneSlot = paneSlot
     }
 
     static func dismantleUIView(_ uiView: PDFView, coordinator: PDFAnnotationCoordinator) {

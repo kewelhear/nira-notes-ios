@@ -12,12 +12,16 @@ final class NotebookCanvasController {
     fileprivate weak var containerView: NiraNotebookContainerView?
 
     func undo() {
+        containerView?.requestFocus()
         containerView?.canvasView.undoManager?.undo()
+        containerView?.persistCurrentDrawing()
         refreshUndoState()
     }
 
     func redo() {
+        containerView?.requestFocus()
         containerView?.canvasView.undoManager?.redo()
+        containerView?.persistCurrentDrawing()
         refreshUndoState()
     }
 
@@ -32,6 +36,10 @@ final class NotebookCanvasController {
 
     func resetZoom() {
         containerView?.fitPageToViewport(animated: true)
+    }
+
+    func requestFocus() {
+        containerView?.requestFocus()
     }
 
     func saveNow() {
@@ -52,7 +60,9 @@ final class NotebookCanvasController {
 final class NiraNotebookContainerView: UIView, PKCanvasViewDelegate {
     let canvasView = PKCanvasView()
     let paperView = PaperTemplateUIView()
-    let toolPicker = PKToolPicker()
+
+    weak var toolPickerManager: WorkspaceToolPickerManager?
+    var paneSlot: EditorPaneSlot = .primary
 
     var pageSize: CGSize = PageOrientation.portrait.pageSize {
         didSet {
@@ -76,14 +86,6 @@ final class NiraNotebookContainerView: UIView, PKCanvasViewDelegate {
         didSet {
             if oldValue != paperTemplate {
                 paperView.paperTemplate = paperTemplate
-            }
-        }
-    }
-
-    var isToolPickerVisible: Bool = true {
-        didSet {
-            if oldValue != isToolPickerVisible {
-                updateToolPickerVisibility()
             }
         }
     }
@@ -121,6 +123,11 @@ final class NiraNotebookContainerView: UIView, PKCanvasViewDelegate {
         canvasView.showsHorizontalScrollIndicator = true
         canvasView.delegate = self
 
+        let focusRecognizer = PassiveFocusGestureRecognizer { [weak self] in
+            self?.requestFocus()
+        }
+        canvasView.addGestureRecognizer(focusRecognizer)
+
         addSubview(canvasView)
         NSLayoutConstraint.activate([
             canvasView.topAnchor.constraint(equalTo: topAnchor),
@@ -134,15 +141,17 @@ final class NiraNotebookContainerView: UIView, PKCanvasViewDelegate {
         paperView.paperTemplate = paperTemplate
         canvasView.insertSubview(paperView, at: 0)
 
-        toolPicker.addObserver(canvasView)
         configureCanvasSize()
     }
 
     override func didMoveToWindow() {
         super.didMoveToWindow()
-        if window != nil {
-            DispatchQueue.main.async { [weak self] in
-                self?.updateToolPickerVisibility()
+        guard window != nil else { return }
+        DispatchQueue.main.async { [weak self] in
+            guard let self, let manager = self.toolPickerManager else { return }
+            manager.registerCanvas(self.canvasView)
+            if manager.activePane == self.paneSlot {
+                manager.focus(canvas: self.canvasView, in: self.paneSlot)
             }
         }
     }
@@ -163,6 +172,10 @@ final class NiraNotebookContainerView: UIView, PKCanvasViewDelegate {
             syncPaperViewLayout()
             updateContentInsets()
         }
+    }
+
+    func requestFocus() {
+        toolPickerManager?.focus(canvas: canvasView, in: paneSlot)
     }
 
     func loadPage(pageID: UUID, drawing: PKDrawing) {
@@ -195,10 +208,10 @@ final class NiraNotebookContainerView: UIView, PKCanvasViewDelegate {
 
     func fitPageToViewport(animated: Bool) {
         guard bounds.width > 0, bounds.height > 0 else { return }
-        let horizontalPadding: CGFloat = 48
-        let verticalPadding: CGFloat = 48
-        let availableWidth = max(bounds.width - horizontalPadding, 100)
-        let availableHeight = max(bounds.height - verticalPadding, 100)
+        let horizontalPadding: CGFloat = 32
+        let verticalPadding: CGFloat = 36
+        let availableWidth = max(bounds.width - horizontalPadding, 80)
+        let availableHeight = max(bounds.height - verticalPadding, 80)
 
         let widthScale = availableWidth / pageSize.width
         let heightScale = availableHeight / pageSize.height
@@ -237,8 +250,8 @@ final class NiraNotebookContainerView: UIView, PKCanvasViewDelegate {
         let scaledWidth = pageSize.width * canvasView.zoomScale
         let scaledHeight = pageSize.height * canvasView.zoomScale
 
-        let horizontalInset = max((bounds.width - scaledWidth) * 0.5, 24)
-        let topInset = max((bounds.height - scaledHeight) * 0.5, 24)
+        let horizontalInset = max((bounds.width - scaledWidth) * 0.5, 16)
+        let topInset = max((bounds.height - scaledHeight) * 0.5, 20)
         let bottomInset = max(topInset, 120) // Extra space for floating PKToolPicker
 
         let newInsets = UIEdgeInsets(
@@ -253,21 +266,11 @@ final class NiraNotebookContainerView: UIView, PKCanvasViewDelegate {
         }
     }
 
-    private func updateToolPickerVisibility() {
-        guard window != nil else { return }
-        toolPicker.setVisible(isToolPickerVisible, forFirstResponder: canvasView)
-        if isToolPickerVisible {
-            if !canvasView.isFirstResponder {
-                canvasView.becomeFirstResponder()
-            }
-        } else {
-            if canvasView.isFirstResponder {
-                canvasView.resignFirstResponder()
-            }
-        }
-    }
-
     // MARK: - PKCanvasViewDelegate / UIScrollViewDelegate
+
+    func canvasViewDidBeginUsingTool(_ canvasView: PKCanvasView) {
+        requestFocus()
+    }
 
     func canvasViewDrawingDidChange(_ canvasView: PKCanvasView) {
         guard !isLoadingDrawing else { return }
@@ -293,17 +296,19 @@ struct NotebookCanvasView: UIViewRepresentable {
     let paperTemplate: PaperTemplate
     let orientation: PageOrientation
     let pencilOnlyMode: Bool
-    let isToolPickerVisible: Bool
+    let paneSlot: EditorPaneSlot
+    let toolPickerManager: WorkspaceToolPickerManager
     let controller: NotebookCanvasController
     let loadDrawing: (UUID) -> PKDrawing
     let saveDrawing: (UUID, PKDrawing) -> Void
 
     func makeUIView(context: Context) -> NiraNotebookContainerView {
         let container = NiraNotebookContainerView()
+        container.paneSlot = paneSlot
+        container.toolPickerManager = toolPickerManager
         container.pageSize = orientation.pageSize
         container.paperColor = paperColor
         container.paperTemplate = paperTemplate
-        container.isToolPickerVisible = isToolPickerVisible
         container.setPencilOnly(pencilOnlyMode)
 
         container.onDrawingChanged = { pageID, drawing in
@@ -314,17 +319,19 @@ struct NotebookCanvasView: UIViewRepresentable {
         }
 
         controller.containerView = container
+        toolPickerManager.registerCanvas(container.canvasView)
         container.loadPage(pageID: pageID, drawing: loadDrawing(pageID))
         return container
     }
 
     func updateUIView(_ uiView: NiraNotebookContainerView, context: Context) {
         controller.containerView = uiView
+        uiView.paneSlot = paneSlot
+        uiView.toolPickerManager = toolPickerManager
         uiView.pageSize = orientation.pageSize
         uiView.paperColor = paperColor
         uiView.paperTemplate = paperTemplate
         uiView.setPencilOnly(pencilOnlyMode)
-        uiView.isToolPickerVisible = isToolPickerVisible
 
         uiView.onDrawingChanged = { pageID, drawing in
             saveDrawing(pageID, drawing)
@@ -340,7 +347,6 @@ struct NotebookCanvasView: UIViewRepresentable {
 
     static func dismantleUIView(_ uiView: NiraNotebookContainerView, coordinator: ()) {
         uiView.persistCurrentDrawing()
-        uiView.toolPicker.setVisible(false, forFirstResponder: uiView.canvasView)
-        uiView.toolPicker.removeObserver(uiView.canvasView)
+        uiView.toolPickerManager?.unregisterCanvas(uiView.canvasView)
     }
 }
