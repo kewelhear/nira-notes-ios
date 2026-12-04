@@ -61,10 +61,11 @@ final class PageTranslationOverlayUIView: UIView {
 
     func applyZoomScale(_ zoomScale: CGFloat) {
         let screenScale = window?.screen.scale ?? UIScreen.main.scale
-        let targetScale = min(max(zoomScale * screenScale, screenScale), 4.0)
+        let targetScale = min(max(zoomScale * screenScale, screenScale), 6.0)
         for container in boxViews {
             if let label = container.viewWithTag(101) as? UILabel {
                 label.contentScaleFactor = targetScale
+                label.layer.contentsScale = targetScale
                 label.setNeedsDisplay()
             }
         }

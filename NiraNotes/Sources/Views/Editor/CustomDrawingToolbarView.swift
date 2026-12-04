@@ -11,6 +11,7 @@ struct CustomDrawingToolbarView: View {
     @State private var showHighlighterPopover: Bool = false
     @State private var showWidthPopover: Bool = false
     @State private var tooltipTool: DrawingToolKind?
+    @State private var availableWidth: CGFloat = 0
 
     private var activeColorBinding: Binding<Color> {
         Binding(
@@ -42,163 +43,20 @@ struct CustomDrawingToolbarView: View {
     var body: some View {
         ZStack(alignment: .top) {
             ScrollView(.horizontal, showsIndicators: false) {
-                HStack(spacing: 10) {
-                    // MARK: - Pinned Custom Vector Drawing Tools
-                    HStack(spacing: 6) {
-                        ForEach(manager.visibleToolbarTools) { tool in
-                            toolIconButton(for: tool)
-                        }
-
-                        // "Tüm Kalemler / Araç Paneli" Big Popover Button
-                        Button {
-                            showToolLibraryPopover = true
-                        } label: {
-                            ZStack {
-                                RoundedRectangle(cornerRadius: 12, style: .continuous)
-                                    .fill(Color.accentColor.opacity(0.13))
-                                    .overlay(
-                                        RoundedRectangle(cornerRadius: 12, style: .continuous)
-                                            .strokeBorder(Color.accentColor.opacity(0.32), lineWidth: 1)
-                                    )
-                                Image(systemName: "square.grid.2x2")
-                                    .font(.system(size: 16, weight: .semibold))
-                                    .foregroundStyle(Color.accentColor)
-                            }
-                            .frame(width: 40, height: 38)
-                        }
-                        .buttonStyle(.plain)
-                        .popover(isPresented: $showToolLibraryPopover, arrowEdge: .top) {
-                            ToolLibraryPopoverView(manager: manager) {
-                                showToolLibraryPopover = false
-                            }
-                        }
-                        .help("Tüm Kalemler ve Araç Paneli")
-                    }
-                    .padding(.vertical, 4)
-
-                    // MARK: - Thickness Presets + Fine Slider (Width & Opacity)
-                    if manager.selectedTool != .lasso {
-                        toolbarDivider
-
-                        HStack(spacing: 6) {
-                            ForEach(manager.selectedTool.widthPresets, id: \.self) { preset in
-                                thicknessPresetButton(preset)
-                            }
-
-                            Button {
-                                showWidthPopover = true
-                            } label: {
-                                HStack(spacing: 3) {
-                                    Image(systemName: "slider.horizontal.3")
-                                        .font(.caption)
-                                    Text(String(format: "%.1f", manager.currentWidth))
-                                        .font(.caption2.monospacedDigit().weight(.semibold))
-                                }
-                                .padding(.horizontal, 8)
-                                .padding(.vertical, 6)
-                                .background(
-                                    Capsule()
-                                        .fill(Color(uiColor: .secondarySystemFill))
-                                )
-                                .foregroundStyle(Color.primary)
-                            }
-                            .buttonStyle(.plain)
-                            .popover(isPresented: $showWidthPopover, arrowEdge: .top) {
-                                widthAndOpacityPopover
-                            }
-                            .help("Kalınlık ve opaklık ayarı")
-                        }
-                    }
-
-                    // MARK: - Color Palette + Custom ColorPicker
-                    if manager.selectedTool.isInkingTool {
-                        toolbarDivider
-
-                        HStack(spacing: 7) {
-                            ForEach(activePalette) { preset in
-                                colorSwatchButton(preset)
-                            }
-
-                            ColorPicker("", selection: activeColorBinding, supportsOpacity: false)
-                                .labelsHidden()
-                                .frame(width: 28, height: 28)
-                                .accessibilityLabel("Özel Renk Seç")
-                        }
-                    }
-
-                    toolbarDivider
-
-                    // MARK: - Insert Media (Photos / Files / Document Scanner)
-                    Menu {
-                        Button {
-                            manager.requestInsertMedia(.photos)
-                        } label: {
-                            Label("Fotoğraflardan Seç", systemImage: "photo.on.rectangle")
-                        }
-
-                        Button {
-                            manager.requestInsertMedia(.files)
-                        } label: {
-                            Label("Dosyalardan Seç", systemImage: "folder")
-                        }
-
-                        Button {
-                            manager.requestInsertMedia(.documentScanner)
-                        } label: {
-                            Label("Belge Tara (Kamera)", systemImage: "doc.viewfinder")
-                        }
-                    } label: {
-                        Image(systemName: "photo.badge.plus")
-                            .font(.system(size: 16, weight: .semibold))
-                            .frame(width: 36, height: 36)
-                            .background(
-                                Circle()
-                                    .fill(Color.accentColor.opacity(0.14))
-                            )
-                            .foregroundStyle(Color.accentColor)
-                    }
-                    .buttonStyle(.plain)
-                    .help("Görsel Ekle veya Belge Tara")
-
-                    toolbarDivider
-
-                    // MARK: - Undo / Redo
-                    HStack(spacing: 4) {
-                        Button {
-                            manager.undoActivePane()
-                        } label: {
-                            Image(systemName: "arrow.uturn.backward")
-                                .font(.subheadline.weight(.medium))
-                                .frame(width: 34, height: 34)
-                                .background(
-                                    Circle()
-                                        .fill(Color(uiColor: .secondarySystemFill))
-                                )
-                        }
-                        .buttonStyle(.plain)
-                        .disabled(!manager.canUndoActivePane)
-                        .opacity(manager.canUndoActivePane ? 1.0 : 0.4)
-                        .help("Geri Al")
-
-                        Button {
-                            manager.redoActivePane()
-                        } label: {
-                            Image(systemName: "arrow.uturn.forward")
-                                .font(.subheadline.weight(.medium))
-                                .frame(width: 34, height: 34)
-                                .background(
-                                    Circle()
-                                        .fill(Color(uiColor: .secondarySystemFill))
-                                )
-                        }
-                        .buttonStyle(.plain)
-                        .disabled(!manager.canRedoActivePane)
-                        .opacity(manager.canRedoActivePane ? 1.0 : 0.4)
-                        .help("Yinele")
-                    }
+                HStack(spacing: 0) {
+                    toolbarPillContent
                 }
-                .padding(.horizontal, 14)
+                .padding(.horizontal, 12)
                 .padding(.vertical, 6)
+                .frame(minWidth: availableWidth, alignment: .center)
+            }
+            .scrollBounceBehavior(.basedOnSize, axes: .horizontal)
+            .onGeometryChange(for: CGFloat.self) { proxy in
+                proxy.size.width
+            } action: { newWidth in
+                if abs(availableWidth - newWidth) > 0.5 {
+                    availableWidth = newWidth
+                }
             }
             .background(.bar)
             .overlay(alignment: .bottom) {
@@ -218,6 +76,174 @@ struct CustomDrawingToolbarView: View {
                     .allowsHitTesting(false)
             }
         }
+    }
+
+    private var toolbarPillContent: some View {
+        HStack(spacing: 10) {
+            // MARK: - Pinned Custom Vector Drawing Tools
+            HStack(spacing: 6) {
+                ForEach(manager.visibleToolbarTools) { tool in
+                    toolIconButton(for: tool)
+                }
+
+                // "Tüm Kalemler / Araç Paneli" Big Popover Button
+                Button {
+                    showToolLibraryPopover = true
+                } label: {
+                    ZStack {
+                        RoundedRectangle(cornerRadius: 12, style: .continuous)
+                            .fill(Color.accentColor.opacity(0.13))
+                            .overlay(
+                                RoundedRectangle(cornerRadius: 12, style: .continuous)
+                                    .strokeBorder(Color.accentColor.opacity(0.32), lineWidth: 1)
+                            )
+                        Image(systemName: "square.grid.2x2")
+                            .font(.system(size: 16, weight: .semibold))
+                            .foregroundStyle(Color.accentColor)
+                    }
+                    .frame(width: 40, height: 38)
+                }
+                .buttonStyle(.plain)
+                .popover(isPresented: $showToolLibraryPopover, arrowEdge: .top) {
+                    ToolLibraryPopoverView(manager: manager) {
+                        showToolLibraryPopover = false
+                    }
+                }
+                .help("Tüm Kalemler ve Araç Paneli")
+            }
+
+            // MARK: - Thickness Presets + Fine Slider (Width & Opacity)
+            if manager.selectedTool != .lasso {
+                toolbarDivider
+
+                HStack(spacing: 6) {
+                    ForEach(manager.selectedTool.widthPresets, id: \.self) { preset in
+                        thicknessPresetButton(preset)
+                    }
+
+                    Button {
+                        showWidthPopover = true
+                    } label: {
+                        HStack(spacing: 3) {
+                            Image(systemName: "slider.horizontal.3")
+                                .font(.caption)
+                            Text(String(format: "%.1f", manager.currentWidth))
+                                .font(.caption2.monospacedDigit().weight(.semibold))
+                        }
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 6)
+                        .background(
+                            Capsule()
+                                .fill(Color(uiColor: .secondarySystemFill))
+                        )
+                        .foregroundStyle(Color.primary)
+                    }
+                    .buttonStyle(.plain)
+                    .popover(isPresented: $showWidthPopover, arrowEdge: .top) {
+                        widthAndOpacityPopover
+                    }
+                    .help("Kalınlık ve opaklık ayarı")
+                }
+            }
+
+            // MARK: - Color Palette + Custom ColorPicker
+            if manager.selectedTool.isInkingTool {
+                toolbarDivider
+
+                HStack(spacing: 7) {
+                    ForEach(activePalette) { preset in
+                        colorSwatchButton(preset)
+                    }
+
+                    ColorPicker("", selection: activeColorBinding, supportsOpacity: false)
+                        .labelsHidden()
+                        .frame(width: 28, height: 28)
+                        .accessibilityLabel("Özel Renk Seç")
+                }
+            }
+
+            toolbarDivider
+
+            // MARK: - Insert Media (Photos / Files / Document Scanner)
+            Menu {
+                Button {
+                    manager.requestInsertMedia(.photos)
+                } label: {
+                    Label("Fotoğraflardan Seç", systemImage: "photo.on.rectangle")
+                }
+
+                Button {
+                    manager.requestInsertMedia(.files)
+                } label: {
+                    Label("Dosyalardan Seç", systemImage: "folder")
+                }
+
+                Button {
+                    manager.requestInsertMedia(.documentScanner)
+                } label: {
+                    Label("Belge Tara (Kamera)", systemImage: "doc.viewfinder")
+                }
+            } label: {
+                Image(systemName: "photo.badge.plus")
+                    .font(.system(size: 16, weight: .semibold))
+                    .frame(width: 36, height: 36)
+                    .background(
+                        Circle()
+                            .fill(Color.accentColor.opacity(0.14))
+                    )
+                    .foregroundStyle(Color.accentColor)
+            }
+            .buttonStyle(.plain)
+            .help("Görsel Ekle veya Belge Tara")
+
+            toolbarDivider
+
+            // MARK: - Undo / Redo
+            HStack(spacing: 4) {
+                Button {
+                    manager.undoActivePane()
+                } label: {
+                    Image(systemName: "arrow.uturn.backward")
+                        .font(.subheadline.weight(.medium))
+                        .frame(width: 34, height: 34)
+                        .background(
+                            Circle()
+                                .fill(Color(uiColor: .secondarySystemFill))
+                        )
+                }
+                .buttonStyle(.plain)
+                .disabled(!manager.canUndoActivePane)
+                .opacity(manager.canUndoActivePane ? 1.0 : 0.4)
+                .help("Geri Al")
+
+                Button {
+                    manager.redoActivePane()
+                } label: {
+                    Image(systemName: "arrow.uturn.forward")
+                        .font(.subheadline.weight(.medium))
+                        .frame(width: 34, height: 34)
+                        .background(
+                            Circle()
+                                .fill(Color(uiColor: .secondarySystemFill))
+                        )
+                }
+                .buttonStyle(.plain)
+                .disabled(!manager.canRedoActivePane)
+                .opacity(manager.canRedoActivePane ? 1.0 : 0.4)
+                .help("Yinele")
+            }
+        }
+        .padding(.horizontal, 12)
+        .padding(.vertical, 6)
+        .background(
+            RoundedRectangle(cornerRadius: 18, style: .continuous)
+                .fill(Color(uiColor: .secondarySystemGroupedBackground).opacity(0.95))
+                .overlay(
+                    RoundedRectangle(cornerRadius: 18, style: .continuous)
+                        .strokeBorder(Color.primary.opacity(0.08), lineWidth: 1)
+                )
+                .shadow(color: Color.black.opacity(0.06), radius: 6, x: 0, y: 2)
+        )
     }
 
     // MARK: - Custom Vector Tool Button

@@ -3,6 +3,63 @@ import PencilKit
 import SwiftUI
 import UIKit
 
+/// Custom `UIScrollView` shared by Notebook and PDF editors that completely isolates Apple Pencil
+/// strokes from scroll/pan/pinch gesture contention so handwriting never jitters.
+final class NiraDocumentScrollView: UIScrollView, UIGestureRecognizerDelegate {
+    override init(frame: CGRect) {
+        super.init(frame: frame)
+        configureTouchIsolation()
+    }
+
+    required init?(coder: NSCoder) {
+        super.init(coder: coder)
+        configureTouchIsolation()
+    }
+
+    private func configureTouchIsolation() {
+        delaysContentTouches = false
+        canCancelContentTouches = false
+        panGestureRecognizer.allowedTouchTypes = [NSNumber(value: UITouch.TouchType.direct.rawValue)]
+        pinchGestureRecognizer?.allowedTouchTypes = [NSNumber(value: UITouch.TouchType.direct.rawValue)]
+    }
+
+    override func touchesShouldCancel(in view: UIView) -> Bool {
+        false
+    }
+
+    func gestureRecognizer(_ gestureRecognizer: UIGestureRecognizer, shouldReceive touch: UITouch) -> Bool {
+        if (gestureRecognizer === panGestureRecognizer || gestureRecognizer === pinchGestureRecognizer),
+           touch.type == .pencil {
+            return false
+        }
+        return true
+    }
+}
+
+/// Updates `contentScaleFactor` and `layer.contentsScale` across `canvasView` and its backing
+/// sublayers after zooming completes so zoomed-in ink stays razor-sharp (Retina up to 6x),
+/// without ever touching `drawing`, `contentOffset`, or `zoomScale`.
+@MainActor
+func applyCanvasRetinaScale(to canvasView: PKCanvasView, zoomScale: CGFloat) {
+    let screenScale = canvasView.window?.screen.scale ?? UIScreen.main.scale
+    let targetScale = min(max(zoomScale * screenScale, screenScale), 6.0)
+    applyScaleRecursively(to: canvasView, scale: targetScale)
+}
+
+@MainActor
+private func applyScaleRecursively(to view: UIView, scale: CGFloat) {
+    if abs(view.contentScaleFactor - scale) > 0.08 {
+        view.contentScaleFactor = scale
+    }
+    if abs(view.layer.contentsScale - scale) > 0.08 {
+        view.layer.contentsScale = scale
+        view.layer.setNeedsDisplay()
+    }
+    for subview in view.subviews {
+        applyScaleRecursively(to: subview, scale: scale)
+    }
+}
+
 @MainActor
 @Observable
 final class NotebookCanvasController {
@@ -174,6 +231,7 @@ final class NotebookPageSlotView: UIView, PKCanvasViewDelegate {
     var onUndoStateChanged: (() -> Void)?
     var onPageBecameActive: ((Int, UUID) -> Void)?
 
+    private(set) var isActivelyDrawing: Bool = false
     private var isLoadingDrawing = false
     private var isUpdatingFromCanvas = false
     private var hasUnsavedChanges = false
@@ -183,7 +241,7 @@ final class NotebookPageSlotView: UIView, PKCanvasViewDelegate {
     private var pencilDoubleTapCoordinator: PencilDoubleTapCoordinator?
 
     override init(frame: CGRect) {
-        super.init(frame: frame)
+        super.init(frame: frame.integral)
         setupViews()
     }
 
@@ -219,10 +277,9 @@ final class NotebookPageSlotView: UIView, PKCanvasViewDelegate {
         canvasView.delegate = self
 
         let focusRecognizer = PassiveFocusGestureRecognizer { [weak self] in
-            guard let self else { return }
-            self.requestFocus()
-            if let pageID = self.pageID {
-                self.onPageBecameActive?(self.pageIndex, pageID)
+            guard let self, !self.isActivelyDrawing else { return }
+            if self.toolPickerManager?.activePane != self.paneSlot {
+                self.requestFocus()
             }
         }
         canvasView.addGestureRecognizer(focusRecognizer)
@@ -254,7 +311,9 @@ final class NotebookPageSlotView: UIView, PKCanvasViewDelegate {
     }
 
     private func syncChildFrames() {
-        let rect = CGRect(origin: .zero, size: bounds.size.width > 1 ? bounds.size : pageSize)
+        let baseSize = bounds.size.width > 1 ? bounds.size : pageSize
+        // Integral pixel-aligned bounds prevent subpixel shimmer/jitter during handwriting
+        let rect = CGRect(origin: .zero, size: baseSize).integral
         if paperView.frame != rect {
             paperView.frame = rect
         }
@@ -281,16 +340,15 @@ final class NotebookPageSlotView: UIView, PKCanvasViewDelegate {
     }
 
     func applyZoomCrispness(scale: CGFloat) {
+        guard !isActivelyDrawing else { return }
         let screenScale = window?.screen.scale ?? UIScreen.main.scale
-        let targetScale = min(max(scale * screenScale, screenScale), 4.0)
-        if abs(paperView.contentScaleFactor - targetScale) > 0.05 {
+        let targetScale = min(max(scale * screenScale, screenScale), 6.0)
+        if abs(paperView.contentScaleFactor - targetScale) > 0.08 {
             paperView.contentScaleFactor = targetScale
+            paperView.layer.contentsScale = targetScale
             paperView.setNeedsDisplay()
         }
-        let canvasScale = min(max(scale * screenScale, screenScale * 1.5), 4.0)
-        if abs(canvasView.contentScaleFactor - canvasScale) > 0.05 {
-            canvasView.contentScaleFactor = canvasScale
-        }
+        applyCanvasRetinaScale(to: canvasView, zoomScale: scale)
         translationOverlayView.applyZoomScale(scale)
     }
 
@@ -398,11 +456,21 @@ final class NotebookPageSlotView: UIView, PKCanvasViewDelegate {
     // MARK: - PKCanvasViewDelegate
 
     func canvasViewDidBeginUsingTool(_ canvasView: PKCanvasView) {
-        requestFocus()
+        isActivelyDrawing = true
         imageLayerController.deselect()
+        // Only focus immediately if switching panes in Split View; avoid mid-stroke SwiftUI state churn
+        if toolPickerManager?.activePane != paneSlot {
+            requestFocus()
+        }
+    }
+
+    func canvasViewDidEndUsingTool(_ canvasView: PKCanvasView) {
+        isActivelyDrawing = false
+        requestFocus()
         if let pageID {
             onPageBecameActive?(pageIndex, pageID)
         }
+        onUndoStateChanged?()
     }
 
     func canvasViewDrawingDidChange(_ canvasView: PKCanvasView) {
@@ -420,7 +488,9 @@ final class NotebookPageSlotView: UIView, PKCanvasViewDelegate {
         }
 
         hasUnsavedChanges = true
-        onUndoStateChanged?()
+        if !isActivelyDrawing {
+            onUndoStateChanged?()
+        }
         scheduleDebouncedSave()
     }
 }
@@ -438,7 +508,7 @@ private struct NotebookTranslationState {
 /// handles all scrolling & 2-finger pinch-zoom smoothly (`0.75x`–`4.0x`, `bouncesZoom = true`,
 /// `decelerationRate = .normal`), and virtualizes off-screen pages outside the visible `±1` window.
 final class NiraNotebookScrollContainerView: UIView, UIScrollViewDelegate {
-    let scrollView = UIScrollView()
+    let scrollView = NiraDocumentScrollView()
     let pagesContentView = UIView()
     private let addPageButton = UIButton(type: .system)
 
@@ -471,6 +541,10 @@ final class NiraNotebookScrollContainerView: UIView, UIScrollViewDelegate {
     private let addButtonHeight: CGFloat = 52
     private let bottomPadding: CGFloat = 44
 
+    var isActivelyDrawing: Bool {
+        mountedSlots.values.contains { $0.isActivelyDrawing }
+    }
+
     var activeSlotView: NotebookPageSlotView? {
         if let slot = mountedSlots[activePageIndex] {
             return slot
@@ -502,11 +576,13 @@ final class NiraNotebookScrollContainerView: UIView, UIScrollViewDelegate {
         scrollView.alwaysBounceHorizontal = false
         scrollView.decelerationRate = .normal
         scrollView.delaysContentTouches = false
+        scrollView.canCancelContentTouches = false
         scrollView.contentInsetAdjustmentBehavior = .never
         scrollView.showsVerticalScrollIndicator = true
         scrollView.showsHorizontalScrollIndicator = true
-        // Restrict scroll pan to finger touches only so Apple Pencil always draws immediately
+        // Restrict scroll pan & pinch to finger touches only so Apple Pencil never conflicts with scrolling
         scrollView.panGestureRecognizer.allowedTouchTypes = [NSNumber(value: UITouch.TouchType.direct.rawValue)]
+        scrollView.pinchGestureRecognizer?.allowedTouchTypes = [NSNumber(value: UITouch.TouchType.direct.rawValue)]
 
         addSubview(scrollView)
         NSLayoutConstraint.activate([
@@ -680,46 +756,46 @@ final class NiraNotebookScrollContainerView: UIView, UIScrollViewDelegate {
             placeholderViews.append(v)
         }
 
-        let contentWidth = max(pageSize.width, 320)
+        let contentWidth = ceil(max(pageSize.width, 320))
         var frames: [CGRect] = []
         frames.reserveCapacity(pageIDs.count)
 
         var y = topPadding
         for i in 0..<pageIDs.count {
-            let x = (contentWidth - pageSize.width) * 0.5
-            let frame = CGRect(x: x, y: y, width: pageSize.width, height: pageSize.height)
+            let x = ((contentWidth - pageSize.width) * 0.5).rounded()
+            let frame = CGRect(x: x, y: y.rounded(), width: pageSize.width, height: pageSize.height).integral
             frames.append(frame)
             placeholderViews[i].frame = frame
             placeholderViews[i].backgroundColor = paperColor.uiColor
-            y += pageSize.height
+            y = frame.maxY
             if i < pageIDs.count - 1 {
                 y += pageSpacing
             }
         }
         pageFrames = frames
 
-        let buttonWidth = min(pageSize.width * 0.55, 340)
+        let buttonWidth = min(pageSize.width * 0.55, 340).rounded()
         addPageButton.frame = CGRect(
-            x: (contentWidth - buttonWidth) * 0.5,
-            y: y + addButtonTopGap,
+            x: ((contentWidth - buttonWidth) * 0.5).rounded(),
+            y: (y + addButtonTopGap).rounded(),
             width: buttonWidth,
             height: addButtonHeight
-        )
+        ).integral
         pagesContentView.bringSubviewToFront(addPageButton)
 
-        let totalHeight = y + addButtonTopGap + addButtonHeight + bottomPadding
+        let totalHeight = ceil(y + addButtonTopGap + addButtonHeight + bottomPadding)
         baseContentSize = CGSize(width: contentWidth, height: totalHeight)
 
         // Update pagesContentView bounds/center & scrollView.contentSize WITHOUT altering zoomScale or contentOffset
         let currentZoom = max(scrollView.zoomScale, 0.01)
-        pagesContentView.bounds = CGRect(origin: .zero, size: baseContentSize)
+        pagesContentView.bounds = CGRect(origin: .zero, size: baseContentSize).integral
         pagesContentView.center = CGPoint(
-            x: baseContentSize.width * currentZoom * 0.5,
-            y: baseContentSize.height * currentZoom * 0.5
+            x: (baseContentSize.width * currentZoom * 0.5).rounded(),
+            y: (baseContentSize.height * currentZoom * 0.5).rounded()
         )
         scrollView.contentSize = CGSize(
-            width: baseContentSize.width * currentZoom,
-            height: baseContentSize.height * currentZoom
+            width: (baseContentSize.width * currentZoom).rounded(),
+            height: (baseContentSize.height * currentZoom).rounded()
         )
 
         for (idx, slot) in mountedSlots where idx < pageFrames.count {
@@ -766,8 +842,8 @@ final class NiraNotebookScrollContainerView: UIView, UIScrollViewDelegate {
         let scaledWidth = baseContentSize.width * scrollView.zoomScale
         let scaledHeight = baseContentSize.height * scrollView.zoomScale
 
-        let horizontalInset = max((bounds.width - scaledWidth) * 0.5, 12)
-        let topInset = max((bounds.height - scaledHeight) * 0.5, 0)
+        let horizontalInset = max(((bounds.width - scaledWidth) * 0.5).rounded(), 12)
+        let topInset = max(((bounds.height - scaledHeight) * 0.5).rounded(), 0)
         let bottomInset: CGFloat = 16
 
         let current = scrollView.contentInset
@@ -1086,6 +1162,9 @@ struct NotebookCanvasView: UIViewRepresentable {
     }
 
     func updateUIView(_ uiView: NiraNotebookScrollContainerView, context: Context) {
+        // Never interrupt or re-layout an active stroke while Apple Pencil is touching the screen
+        guard !uiView.isActivelyDrawing else { return }
+
         controller.containerView = uiView
         uiView.paneSlot = paneSlot
         uiView.toolPickerManager = toolPickerManager

@@ -240,6 +240,7 @@ final class PDFPageSlotView: UIView, PKCanvasViewDelegate {
     var onUndoStateChanged: (() -> Void)?
     var onPageBecameActive: ((Int) -> Void)?
 
+    private(set) var isActivelyDrawing: Bool = false
     private var isLoadingDrawing = false
     private var isUpdatingFromCanvas = false
     private var hasUnsavedChanges = false
@@ -249,7 +250,7 @@ final class PDFPageSlotView: UIView, PKCanvasViewDelegate {
     private var pencilDoubleTapCoordinator: PencilDoubleTapCoordinator?
 
     override init(frame: CGRect) {
-        super.init(frame: frame)
+        super.init(frame: frame.integral)
         setupViews()
     }
 
@@ -286,10 +287,9 @@ final class PDFPageSlotView: UIView, PKCanvasViewDelegate {
         canvasView.delegate = self
 
         let focusRecognizer = PassiveFocusGestureRecognizer { [weak self] in
-            guard let self else { return }
-            self.requestFocus()
-            if self.pageIndex >= 0 {
-                self.onPageBecameActive?(self.pageIndex)
+            guard let self, !self.isActivelyDrawing else { return }
+            if self.toolPickerManager?.activePane != self.paneSlot {
+                self.requestFocus()
             }
         }
         canvasView.addGestureRecognizer(focusRecognizer)
@@ -322,7 +322,9 @@ final class PDFPageSlotView: UIView, PKCanvasViewDelegate {
     }
 
     private func syncChildFrames() {
-        let rect = CGRect(origin: .zero, size: bounds.size.width > 1 ? bounds.size : pageCanvasSize)
+        let baseSize = bounds.size.width > 1 ? bounds.size : pageCanvasSize
+        // Integral pixel-aligned bounds prevent subpixel shimmer/jitter during handwriting
+        let rect = CGRect(origin: .zero, size: baseSize).integral
         if pdfPageView.frame != rect {
             pdfPageView.frame = rect
         }
@@ -349,12 +351,9 @@ final class PDFPageSlotView: UIView, PKCanvasViewDelegate {
     }
 
     func applyZoomCrispness(scale: CGFloat) {
-        // CATiledLayer on pdfPageView re-renders crisp vector tiles natively at every zoom level.
-        let screenScale = window?.screen.scale ?? UIScreen.main.scale
-        let canvasScale = min(max(scale * screenScale, screenScale * 1.5), 4.0)
-        if abs(canvasView.contentScaleFactor - canvasScale) > 0.05 {
-            canvasView.contentScaleFactor = canvasScale
-        }
+        guard !isActivelyDrawing else { return }
+        // CATiledLayer on pdfPageView re-renders crisp vector tiles natively; scale PKCanvasView layers up to 6x Retina.
+        applyCanvasRetinaScale(to: canvasView, zoomScale: scale)
         translationOverlayView.applyZoomScale(scale)
     }
 
@@ -469,11 +468,20 @@ final class PDFPageSlotView: UIView, PKCanvasViewDelegate {
     // MARK: - PKCanvasViewDelegate
 
     func canvasViewDidBeginUsingTool(_ canvasView: PKCanvasView) {
-        requestFocus()
+        isActivelyDrawing = true
         imageLayerController.deselect()
+        if toolPickerManager?.activePane != paneSlot {
+            requestFocus()
+        }
+    }
+
+    func canvasViewDidEndUsingTool(_ canvasView: PKCanvasView) {
+        isActivelyDrawing = false
+        requestFocus()
         if pageIndex >= 0 {
             onPageBecameActive?(pageIndex)
         }
+        onUndoStateChanged?()
     }
 
     func canvasViewDrawingDidChange(_ canvasView: PKCanvasView) {
@@ -491,7 +499,9 @@ final class PDFPageSlotView: UIView, PKCanvasViewDelegate {
         }
 
         hasUnsavedChanges = true
-        onUndoStateChanged?()
+        if !isActivelyDrawing {
+            onUndoStateChanged?()
+        }
         scheduleDebouncedSave()
     }
 }
@@ -507,7 +517,7 @@ private struct PDFTranslationState {
 /// handles smooth 0.75x–4.0x pinch-zoom and scrolling with zero gesture clashes,
 /// and mounts high-resolution `TiledPDFPageUIView` + `PKCanvasView` slots only for visible `±1` pages.
 final class NiraPDFScrollContainerView: UIView, UIScrollViewDelegate {
-    let scrollView = UIScrollView()
+    let scrollView = NiraDocumentScrollView()
     let pagesContentView = UIView()
     private let loadingIndicator = UIActivityIndicatorView(style: .large)
 
@@ -534,6 +544,10 @@ final class NiraPDFScrollContainerView: UIView, UIScrollViewDelegate {
     private let pageSpacing: CGFloat = 16
     private let topPadding: CGFloat = 16
     private let bottomPadding: CGFloat = 36
+
+    var isActivelyDrawing: Bool {
+        mountedSlots.values.contains { $0.isActivelyDrawing }
+    }
 
     var activeSlotView: PDFPageSlotView? {
         if let slot = mountedSlots[activePageIndex] {
@@ -566,11 +580,13 @@ final class NiraPDFScrollContainerView: UIView, UIScrollViewDelegate {
         scrollView.alwaysBounceHorizontal = false
         scrollView.decelerationRate = .normal
         scrollView.delaysContentTouches = false
+        scrollView.canCancelContentTouches = false
         scrollView.contentInsetAdjustmentBehavior = .never
         scrollView.showsVerticalScrollIndicator = true
         scrollView.showsHorizontalScrollIndicator = true
-        // Restrict scroll pan to finger touches so Apple Pencil strokes begin instantaneously
+        // Restrict scroll pan & pinch to finger touches so Apple Pencil strokes never conflict
         scrollView.panGestureRecognizer.allowedTouchTypes = [NSNumber(value: UITouch.TouchType.direct.rawValue)]
+        scrollView.pinchGestureRecognizer?.allowedTouchTypes = [NSNumber(value: UITouch.TouchType.direct.rawValue)]
 
         addSubview(scrollView)
         NSLayoutConstraint.activate([
@@ -693,14 +709,14 @@ final class NiraPDFScrollContainerView: UIView, UIScrollViewDelegate {
         clearPlaceholders()
         guard !pageSizes.isEmpty else { return }
 
-        let maxWidth = max(pageSizes.map(\.width).max() ?? PageOrientation.portrait.pageSize.width, 320)
+        let maxWidth = ceil(max(pageSizes.map(\.width).max() ?? PageOrientation.portrait.pageSize.width, 320))
         var frames: [CGRect] = []
         frames.reserveCapacity(pageSizes.count)
 
         var y = topPadding
         for (i, size) in pageSizes.enumerated() {
-            let x = (maxWidth - size.width) * 0.5
-            let frame = CGRect(x: x, y: y, width: size.width, height: size.height)
+            let x = ((maxWidth - size.width) * 0.5).rounded()
+            let frame = CGRect(x: x, y: y.rounded(), width: size.width, height: size.height).integral
             frames.append(frame)
 
             let placeholder = UIView(frame: frame)
@@ -711,18 +727,21 @@ final class NiraPDFScrollContainerView: UIView, UIScrollViewDelegate {
             pagesContentView.addSubview(placeholder)
             placeholderViews.append(placeholder)
 
-            y += size.height
+            y = frame.maxY
             if i < pageSizes.count - 1 {
                 y += pageSpacing
             }
         }
 
         pageFrames = frames
-        baseContentSize = CGSize(width: maxWidth, height: y + bottomPadding)
+        baseContentSize = CGSize(width: maxWidth, height: ceil(y + bottomPadding))
 
         pagesContentView.transform = .identity
-        pagesContentView.bounds = CGRect(origin: .zero, size: baseContentSize)
-        pagesContentView.center = CGPoint(x: baseContentSize.width * 0.5, y: baseContentSize.height * 0.5)
+        pagesContentView.bounds = CGRect(origin: .zero, size: baseContentSize).integral
+        pagesContentView.center = CGPoint(
+            x: (baseContentSize.width * 0.5).rounded(),
+            y: (baseContentSize.height * 0.5).rounded()
+        )
         scrollView.zoomScale = 1.0
         scrollView.contentSize = baseContentSize
     }
@@ -768,8 +787,8 @@ final class NiraPDFScrollContainerView: UIView, UIScrollViewDelegate {
         let scaledWidth = baseContentSize.width * scrollView.zoomScale
         let scaledHeight = baseContentSize.height * scrollView.zoomScale
 
-        let horizontalInset = max((bounds.width - scaledWidth) * 0.5, 12)
-        let topInset = max((bounds.height - scaledHeight) * 0.5, 0)
+        let horizontalInset = max(((bounds.width - scaledWidth) * 0.5).rounded(), 12)
+        let topInset = max(((bounds.height - scaledHeight) * 0.5).rounded(), 0)
         let bottomInset: CGFloat = 16
 
         let current = scrollView.contentInset
@@ -1070,6 +1089,9 @@ struct PDFAnnotationCanvasView: UIViewRepresentable {
     }
 
     func updateUIView(_ uiView: NiraPDFScrollContainerView, context: Context) {
+        // Never interrupt or re-layout an active stroke while Apple Pencil is touching the screen
+        guard !uiView.isActivelyDrawing else { return }
+
         controller.containerView = uiView
         uiView.paneSlot = paneSlot
         uiView.toolPickerManager = toolPickerManager

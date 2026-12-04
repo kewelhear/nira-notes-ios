@@ -626,12 +626,16 @@ final class DrawHoldGestureMonitor: UIGestureRecognizer, UIGestureRecognizerDele
     private var sampledPoints: [CGPoint] = []
     private var totalPathLength: CGFloat = 0
     private var stationaryAnchor: CGPoint = .zero
+    private var lastMoveTimestamp: CFTimeInterval = 0
     private var holdWorkItem: DispatchWorkItem?
+    private var recognizeTask: Task<Void, Never>?
+    private var holdGeneration: Int = 0
     private var holdTriggered: Bool = false
 
-    private let holdDuration: TimeInterval = 0.45
-    private let stationaryRadiusPoints: CGFloat = 9.0
+    private let holdDuration: TimeInterval = 0.52
+    private let stationaryRadiusPoints: CGFloat = 6.0
     private let cancelPreviewRadiusPoints: CGFloat = 20.0
+    private let minShapePathLength: CGFloat = 48.0
 
     init(
         canvasView: PKCanvasView,
@@ -683,6 +687,7 @@ final class DrawHoldGestureMonitor: UIGestureRecognizer, UIGestureRecognizerDele
         sampledPoints = [canvasPt]
         totalPathLength = 0
         stationaryAnchor = screenPt
+        lastMoveTimestamp = CACurrentMediaTime()
         holdTriggered = false
     }
 
@@ -701,9 +706,11 @@ final class DrawHoldGestureMonitor: UIGestureRecognizer, UIGestureRecognizerDele
 
         if let last = sampledPoints.last {
             let delta = hypot(canvasPt.x - last.x, canvasPt.y - last.y)
-            if delta >= 1.5 {
+            if delta >= 2.0 {
                 totalPathLength += delta
-                sampledPoints.append(canvasPt)
+                if sampledPoints.count < 600 {
+                    sampledPoints.append(canvasPt)
+                }
             }
         }
 
@@ -714,23 +721,31 @@ final class DrawHoldGestureMonitor: UIGestureRecognizer, UIGestureRecognizerDele
             if driftFromAnchor > cancelPreviewRadiusPoints {
                 holdTriggered = false
                 stationaryAnchor = screenPt
+                lastMoveTimestamp = CACurrentMediaTime()
                 onHoldCancelled()
-                scheduleHoldTimer()
+                ensureStillnessTimerScheduled()
             }
             return
         }
 
         if driftFromAnchor > stationaryRadiusPoints {
+            // Update timestamp without reallocating DispatchWorkItem during active fluent writing
             stationaryAnchor = screenPt
-            scheduleHoldTimer()
+            lastMoveTimestamp = CACurrentMediaTime()
+            if totalPathLength >= minShapePathLength && holdWorkItem == nil {
+                ensureStillnessTimerScheduled()
+            }
         }
     }
 
     override func touchesEnded(_ touches: Set<UITouch>, with event: UIEvent) {
         super.touchesEnded(touches, with: event)
         guard let touch = trackedTouch, touches.contains(touch) else { return }
+        holdGeneration += 1
         holdWorkItem?.cancel()
         holdWorkItem = nil
+        recognizeTask?.cancel()
+        recognizeTask = nil
         trackedTouch = nil
         onStrokeTouchEnded()
         state = .failed
@@ -742,27 +757,61 @@ final class DrawHoldGestureMonitor: UIGestureRecognizer, UIGestureRecognizerDele
         state = .failed
     }
 
-    private func scheduleHoldTimer() {
-        holdWorkItem?.cancel()
-        guard totalPathLength >= 36 else { return }
+    private func ensureStillnessTimerScheduled() {
+        guard holdWorkItem == nil, totalPathLength >= minShapePathLength else { return }
+        let now = CACurrentMediaTime()
+        let elapsed = now - lastMoveTimestamp
+        let remaining = max(holdDuration - elapsed, 0.05)
 
+        let expectedGeneration = holdGeneration
         let item = DispatchWorkItem { [weak self] in
-            guard let self, self.trackedTouch != nil, !self.holdTriggered else { return }
+            guard let self else { return }
+            self.holdWorkItem = nil
+            guard self.trackedTouch != nil,
+                  !self.holdTriggered,
+                  self.holdGeneration == expectedGeneration else {
+                return
+            }
+
+            let stillFor = CACurrentMediaTime() - self.lastMoveTimestamp
+            if stillFor < self.holdDuration - 0.02 {
+                // Pencil is still actively moving (normal writing) -> silently wait without blocking Main Thread
+                self.ensureStillnessTimerScheduled()
+                return
+            }
+
             let snapshot = self.sampledPoints
-            guard let recognized = ShapeSnapEngine.recognize(points: snapshot) else { return }
-            self.holdTriggered = true
-            self.onHoldShapeRecognized(recognized)
+            self.recognizeTask?.cancel()
+            self.recognizeTask = Task { [weak self] in
+                let recognized = await Task.detached(priority: .userInitiated) {
+                    ShapeSnapEngine.recognize(points: snapshot)
+                }.value
+                guard let self,
+                      !Task.isCancelled,
+                      self.trackedTouch != nil,
+                      !self.holdTriggered,
+                      self.holdGeneration == expectedGeneration,
+                      let recognized else {
+                    return
+                }
+                self.holdTriggered = true
+                self.onHoldShapeRecognized(recognized)
+            }
         }
         holdWorkItem = item
-        DispatchQueue.main.asyncAfter(deadline: .now() + holdDuration, execute: item)
+        DispatchQueue.main.asyncAfter(deadline: .now() + remaining, execute: item)
     }
 
     private func resetTracking(notifyCancel: Bool) {
+        holdGeneration += 1
         holdWorkItem?.cancel()
         holdWorkItem = nil
+        recognizeTask?.cancel()
+        recognizeTask = nil
         trackedTouch = nil
         sampledPoints.removeAll(keepingCapacity: true)
         totalPathLength = 0
+        lastMoveTimestamp = 0
         if holdTriggered && notifyCancel {
             onHoldCancelled()
         }
@@ -913,6 +962,13 @@ final class DrawHoldShapeCoordinator {
                 lineWidth: width
             )
             return .ephemeralLaser
+        }
+
+        // Fast-path: normal handwriting with standard pens never touches or copies PKDrawing.strokes
+        let needsPatternTransform = (activeTool == .dashedPen || activeTool == .dottedPen || activeTool == .doubleLinePen)
+        let needsStraightHighlight = (activeTool == .highlighter && toolPickerManager?.highlighterStraightLineLock == true)
+        if !hasPendingCommit && !needsPatternTransform && !needsStraightHighlight {
+            return .unchanged
         }
 
         var strokes = canvasView.drawing.strokes
