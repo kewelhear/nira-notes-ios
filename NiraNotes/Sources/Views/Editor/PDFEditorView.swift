@@ -8,13 +8,14 @@ struct PDFEditorView: View {
     let paneSlot: EditorPaneSlot
     let isSplitMode: Bool
     let isGeminiDrawerOpen: Bool
+    let isPortalBrowserOpen: Bool
     let isRegionTranslateActive: Bool
     @Bindable var toolPickerManager: WorkspaceToolPickerManager
     let onClose: () -> Void
     let onToggleSplitView: () -> Void
     let onToggleGeminiDrawer: () -> Void
+    let onTogglePortalBrowser: () -> Void
     let onStartRegionTranslate: () -> Void
-    let onTranslateFullPage: () -> Void
     let onRegisterPaneContext: (EditorPaneSlot, EditorPaneContext) -> Void
     let onRegionCaptured: (UIImage, String) -> Void
     let onCancelRegionTranslate: () -> Void
@@ -27,6 +28,12 @@ struct PDFEditorView: View {
     @State private var renameText: String = ""
     @State private var pageJumpText: String = ""
     @State private var controller = PDFEditorController()
+
+    // In-place page overlay translation state
+    @State private var isExtractingInPlace: Bool = false
+    @State private var inPlaceTranslationPageIndex: Int?
+    @State private var inPlaceTranslationData: PositionedPageText?
+    @State private var inPlaceNoticeMessage: String?
 
     @State private var isExportingPDF: Bool = false
     @State private var exportedPDFItem: ExportedPDFItem?
@@ -69,6 +76,21 @@ struct PDFEditorView: View {
                             )
                             .ignoresSafeArea(.container, edges: .bottom)
 
+                            // Direct In-Place Translation Overlay on top of the active PDF page
+                            if inPlaceTranslationPageIndex == controller.currentPageIndex,
+                               let translationData = inPlaceTranslationData {
+                                InPlaceTranslationOverlayView(
+                                    positionedPage: translationData,
+                                    pageBackgroundColor: Color.white,
+                                    pageTextColor: Color.black,
+                                    sourceLabel: "\(doc.title) • Sayfa \(controller.currentPageIndex + 1)",
+                                    aiSettings: aiSettings,
+                                    onDismiss: {
+                                        clearInPlaceTranslation()
+                                    }
+                                )
+                            }
+
                             if isRegionTranslateActive {
                                 RegionTranslationOverlayView(
                                     targetLanguage: aiSettings.targetTranslationLanguage,
@@ -80,12 +102,29 @@ struct PDFEditorView: View {
                                         )
                                     },
                                     onTranslateFullPage: {
-                                        onTranslateFullPage()
+                                        onCancelRegionTranslate()
+                                        startInPlaceTranslation(for: doc)
                                     },
                                     onCancel: {
                                         onCancelRegionTranslate()
                                     }
                                 )
+                            }
+
+                            if isExtractingInPlace {
+                                ZStack {
+                                    Color.black.opacity(0.20)
+                                        .ignoresSafeArea()
+                                    VStack(spacing: 10) {
+                                        ProgressView()
+                                            .controlSize(.large)
+                                        Text("Sayfa metni analiz ediliyor...")
+                                            .font(.subheadline.weight(.semibold))
+                                    }
+                                    .padding(.horizontal, 24)
+                                    .padding(.vertical, 18)
+                                    .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
+                                }
                             }
                         }
                     }
@@ -130,20 +169,27 @@ struct PDFEditorView: View {
                     }
                     Button("Vazgeç", role: .cancel) {}
                 }
-                .alert("PDF Dışa Aktarma Hatası", isPresented: Binding(
-                    get: { exportErrorMessage != nil },
-                    set: { if !$0 { exportErrorMessage = nil } }
+                .alert("Bilgi", isPresented: Binding(
+                    get: { exportErrorMessage != nil || inPlaceNoticeMessage != nil },
+                    set: {
+                        if !$0 {
+                            exportErrorMessage = nil
+                            inPlaceNoticeMessage = nil
+                        }
+                    }
                 )) {
                     Button("Tamam", role: .cancel) {
                         exportErrorMessage = nil
+                        inPlaceNoticeMessage = nil
                     }
                 } message: {
-                    Text(exportErrorMessage ?? "")
+                    Text(exportErrorMessage ?? inPlaceNoticeMessage ?? "")
                 }
                 .onAppear {
                     publishPaneContext(for: doc)
                 }
                 .onChange(of: controller.currentPageIndex) { _, _ in
+                    clearInPlaceTranslation()
                     publishPaneContext(for: doc)
                 }
                 .onChange(of: controller.pageCount) { _, _ in
@@ -190,7 +236,7 @@ struct PDFEditorView: View {
             } label: {
                 HStack(spacing: 6) {
                     Image(systemName: "doc.richtext")
-                        .foregroundStyle(.red)
+                        .foregroundStyle(Color.red)
                     Text(doc.title)
                         .font(.headline)
                         .lineLimit(1)
@@ -224,38 +270,8 @@ struct PDFEditorView: View {
             .controlSize(.small)
             .help("Yan Yana Split View Aç")
 
-            // Translate Menu
-            Menu {
-                Button {
-                    controller.saveAll()
-                    onStartRegionTranslate()
-                } label: {
-                    Label("Bölge Seçerek Çevir", systemImage: "crop")
-                }
-
-                Button {
-                    controller.saveAll()
-                    onTranslateFullPage()
-                } label: {
-                    Label("Tüm Sayfayı Çevir", systemImage: "doc.text")
-                }
-
-                Divider()
-
-                Picker("Hedef Dil", selection: $aiSettings.targetTranslationLanguage) {
-                    ForEach(TranslationLanguage.allCases) { lang in
-                        Text(lang.displayName).tag(lang)
-                    }
-                }
-            } label: {
-                Image(systemName: "globe")
-                    .font(.body.weight(.medium))
-                    .frame(width: 30, height: 30)
-            }
-            .buttonStyle(.bordered)
-            .controlSize(.small)
-            .tint(isRegionTranslateActive ? Color.accentColor : nil)
-            .help("Anında Çeviri (Bölge veya Tüm Sayfa)")
+            // Sayfa Araçları (In-Place Translation, Mini Portal Browser, Quick Page Actions)
+            pageToolsMenu(doc: doc)
 
             // Gemini AI Drawer Toggle
             Button {
@@ -277,7 +293,7 @@ struct PDFEditorView: View {
                                 : Color.accentColor.opacity(0.14)
                         )
                 )
-                .foregroundStyle(isGeminiDrawerOpen ? .white : Color.accentColor)
+                .foregroundStyle(isGeminiDrawerOpen ? Color.white : Color.accentColor)
             }
             .buttonStyle(.plain)
             .help("Gemini AI Asistanını Aç/Kapat")
@@ -299,27 +315,19 @@ struct PDFEditorView: View {
             Button {
                 store.pencilOnlyMode.toggle()
             } label: {
-                HStack(spacing: 5) {
-                    Image(systemName: store.pencilOnlyMode ? "applepencil.tip" : "hand.draw")
-                    Text(store.pencilOnlyMode ? "Sadece Kalem" : "Kalem + Parmak")
-                        .font(.caption.weight(.semibold))
-                }
-                .padding(.horizontal, 9)
-                .padding(.vertical, 6)
-                .background(
-                    Capsule()
-                        .fill(
-                            store.pencilOnlyMode
-                                ? Color.accentColor
-                                : Color(uiColor: .secondarySystemFill)
-                        )
-                )
-                .foregroundStyle(store.pencilOnlyMode ? .white : .primary)
+                Image(systemName: store.pencilOnlyMode ? "applepencil.tip" : "hand.draw")
+                    .font(.body.weight(.medium))
+                    .frame(width: 30, height: 30)
+                    .background(
+                        RoundedRectangle(cornerRadius: 7, style: .continuous)
+                            .fill(store.pencilOnlyMode ? Color.accentColor : Color(uiColor: .secondarySystemFill))
+                    )
+                    .foregroundStyle(store.pencilOnlyMode ? Color.white : Color.primary)
             }
             .buttonStyle(.plain)
-            .help("Sadece Apple Pencil ile Çiz modunu aç/kapat")
+            .help(store.pencilOnlyMode ? "Sadece Apple Pencil ile Çiz (Açık)" : "Kalem + Parmak ile Çiz")
 
-            // ToolPicker visibility toggle
+            // Custom Pen Bar visibility toggle
             Button {
                 toolPickerManager.isToolPickerVisible.toggle()
             } label: {
@@ -329,7 +337,7 @@ struct PDFEditorView: View {
                         : "pencil.tip.crop.circle"
                 )
                 .font(.title3)
-                .foregroundStyle(toolPickerManager.isToolPickerVisible ? Color.accentColor : .secondary)
+                .foregroundStyle(toolPickerManager.isToolPickerVisible ? Color.accentColor : Color.secondary)
             }
             .buttonStyle(.plain)
             .help("Kalem Araç Çubuğunu Göster/Gizle")
@@ -359,13 +367,13 @@ struct PDFEditorView: View {
                     HStack(spacing: 5) {
                         Image(systemName: "doc.richtext")
                             .font(.caption.weight(.semibold))
-                            .foregroundStyle(.red)
+                            .foregroundStyle(Color.red)
                         Text(doc.title)
                             .font(.subheadline.weight(.semibold))
                             .lineLimit(1)
                         Image(systemName: "chevron.down")
                             .font(.caption2.weight(.semibold))
-                            .foregroundStyle(.secondary)
+                            .foregroundStyle(Color.secondary)
                     }
                 }
                 .buttonStyle(.plain)
@@ -373,6 +381,8 @@ struct PDFEditorView: View {
                 Spacer(minLength: 4)
 
                 pageControlsPill(compact: true)
+
+                pageToolsMenu(doc: doc, compact: true)
 
                 undoRedoButtons
 
@@ -396,7 +406,7 @@ struct PDFEditorView: View {
                     } label: {
                         Image(systemName: "xmark.circle.fill")
                             .font(.body)
-                            .foregroundStyle(.secondary)
+                            .foregroundStyle(Color.secondary)
                     }
                     .buttonStyle(.plain)
                     .help("İkinci Paneli Kapat")
@@ -410,6 +420,84 @@ struct PDFEditorView: View {
                 controller.requestFocus()
             }
         }
+    }
+
+    // MARK: - Sayfa Araçları Menu
+
+    @ViewBuilder
+    private func pageToolsMenu(doc: NoteDocument, compact: Bool = false) -> some View {
+        let isTranslating = (inPlaceTranslationPageIndex == controller.currentPageIndex)
+
+        Menu {
+            Button {
+                if isTranslating {
+                    clearInPlaceTranslation()
+                } else {
+                    startInPlaceTranslation(for: doc)
+                }
+            } label: {
+                Label(
+                    isTranslating ? "Yerinde Çeviriyi Kapat" : "Sayfayı Yerinde Çevir",
+                    systemImage: isTranslating ? "eye.slash" : "globe"
+                )
+            }
+
+            Button {
+                controller.saveAll()
+                onStartRegionTranslate()
+            } label: {
+                Label("Bölge Seçerek Çevir", systemImage: "crop")
+            }
+
+            Divider()
+
+            Button {
+                onTogglePortalBrowser()
+            } label: {
+                Label(
+                    isPortalBrowserOpen ? "Üniversite Portalını Kapat" : "Mini Tarayıcı (Üniversite Portalı)",
+                    systemImage: "graduationcap"
+                )
+            }
+
+            Divider()
+
+            Button {
+                controller.resetZoom()
+            } label: {
+                Label("Sayfaya Sığdır", systemImage: "arrow.up.left.and.arrow.down.right")
+            }
+
+            Button {
+                pageJumpText = "\(controller.currentPageIndex + 1)"
+                showGoToPageAlert = true
+            } label: {
+                Label("Sayfaya Git", systemImage: "arrow.right.doc.on.clipboard")
+            }
+
+            Divider()
+
+            Button(role: .destructive) {
+                showClearConfirmation = true
+            } label: {
+                Label("Sayfayı Temizle", systemImage: "eraser")
+            }
+        } label: {
+            if compact {
+                Image(systemName: "wrench.and.screwdriver")
+                    .font(.subheadline.weight(.medium))
+                    .frame(width: 26, height: 26)
+                    .foregroundStyle((isTranslating || isPortalBrowserOpen) ? Color.accentColor : Color.primary)
+            } else {
+                Image(systemName: "wrench.and.screwdriver")
+                    .font(.body.weight(.medium))
+                    .frame(width: 30, height: 30)
+            }
+        }
+        .buttonStyle(.bordered)
+        .controlSize(.small)
+        .tint((isTranslating || isPortalBrowserOpen) ? Color.accentColor : nil)
+        .help("Sayfa Araçları (Yerinde Çeviri, Mini Tarayıcı, Hızlı İşlemler)")
     }
 
     // MARK: - Reusable Subviews
@@ -499,19 +587,6 @@ struct PDFEditorView: View {
             }
 
             Button {
-                pageJumpText = "\(controller.currentPageIndex + 1)"
-                showGoToPageAlert = true
-            } label: {
-                Label("Sayfaya Git", systemImage: "arrow.right.doc.on.clipboard")
-            }
-
-            Button {
-                controller.resetZoom()
-            } label: {
-                Label("Sayfaya Sığdır", systemImage: "arrow.up.left.and.arrow.down.right")
-            }
-
-            Button {
                 store.toggleFavorite(doc.id)
             } label: {
                 Label(
@@ -525,14 +600,6 @@ struct PDFEditorView: View {
                 showRenameAlert = true
             } label: {
                 Label("Yeniden Adlandır", systemImage: "pencil")
-            }
-
-            Divider()
-
-            Button(role: .destructive) {
-                showClearConfirmation = true
-            } label: {
-                Label("Bu Sayfadaki Çizimleri Temizle", systemImage: "eraser")
             }
         } label: {
             Image(systemName: "ellipsis.circle")
@@ -560,6 +627,37 @@ struct PDFEditorView: View {
     }
 
     // MARK: - Actions & Context Registration
+
+    private func startInPlaceTranslation(for doc: NoteDocument) {
+        controller.saveAll()
+        let pageIdx = controller.currentPageIndex
+        isExtractingInPlace = true
+
+        Task {
+            let positioned = await LocalTextExtractor.extractPositionedBlocksForPDF(
+                document: doc,
+                pageIndex: pageIdx,
+                store: store
+            )
+            isExtractingInPlace = false
+
+            if let positioned, !positioned.blocks.isEmpty {
+                withAnimation(.easeInOut(duration: 0.18)) {
+                    inPlaceTranslationData = positioned
+                    inPlaceTranslationPageIndex = pageIdx
+                }
+            } else {
+                inPlaceNoticeMessage = "Bu PDF sayfasında yerinde çevrilecek okunabilir metin bulunamadı."
+            }
+        }
+    }
+
+    private func clearInPlaceTranslation() {
+        withAnimation(.easeInOut(duration: 0.16)) {
+            inPlaceTranslationPageIndex = nil
+            inPlaceTranslationData = nil
+        }
+    }
 
     private func publishPaneContext(for doc: NoteDocument) {
         let currentIndex = controller.currentPageIndex

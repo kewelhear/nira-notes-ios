@@ -808,7 +808,7 @@ final class DrawHoldShapeCoordinator {
             canvasView: canvasView,
             shouldTrackTool: { [weak self] in
                 guard let manager = self?.toolPickerManager else { return true }
-                return manager.selectedTool.isInkingTool
+                return manager.drawAndHoldEnabled && manager.selectedTool.supportsDrawAndHold
             },
             onHoldShapeRecognized: { [weak self] shape in
                 self?.handleHoldRecognized(shape)
@@ -876,29 +876,330 @@ final class DrawHoldShapeCoordinator {
         CATransaction.commit()
     }
 
-    /// Called from `canvasViewDrawingDidChange`. If a Draw & Hold shape was locked before lift,
-    /// replaces the newly committed last `PKStroke` with a clean geometric `PKStroke` matching its style.
-    /// Returns `true` if a stroke replacement was applied.
-    func applyPendingSnapIfNeeded(on canvasView: PKCanvasView) -> Bool {
-        guard hasPendingCommit, let fallbackShape = pendingShape else {
-            return false
+    /// Processes a newly finalized stroke on `canvasView`:
+    /// 1. Laser Pointer -> removes stroke from `PKDrawing` and renders a 1.5s fading glowing trail (returns `.ephemeralLaser`)
+    /// 2. Draw & Hold -> replaces last stroke with clean geometric `PKStroke` (or dashed/dotted version if pattern pen!)
+    /// 3. Dashed / Dotted Pen / Highlighter Straight Lock -> converts last stroke into true `PKStroke` segments/dots/line
+    enum PostProcessResult {
+        case unchanged
+        case modifiedDrawing
+        case ephemeralLaser
+    }
+
+    func postProcessLatestStroke(
+        on canvasView: PKCanvasView,
+        laserOverlay: LaserPointerOverlayController?
+    ) -> PostProcessResult {
+        let activeTool = toolPickerManager?.selectedTool ?? .ballpoint
+
+        // 1. Laser Pointer: never persists into PKDrawing; fades out smoothly over ~1.5s
+        if activeTool == .laserPointer {
+            hasPendingCommit = false
+            pendingShape = nil
+            hidePreview()
+
+            var strokes = canvasView.drawing.strokes
+            guard let lastStroke = strokes.popLast() else { return .unchanged }
+            let pts = ShapeSnapEngine.extractPoints(from: lastStroke)
+            let laserColor = toolPickerManager?.uiColor(for: .laserPointer)
+                ?? UIColor(red: 0.96, green: 0.16, blue: 0.20, alpha: 1.0)
+            let width = toolPickerManager?.currentWidth ?? 6.0
+
+            canvasView.drawing = PKDrawing(strokes: strokes)
+            laserOverlay?.emitFadingTrail(
+                points: pts,
+                zoomScale: max(canvasView.zoomScale, 0.01),
+                color: laserColor,
+                lineWidth: width
+            )
+            return .ephemeralLaser
         }
 
-        hasPendingCommit = false
-        pendingShape = nil
-        hidePreview()
-
         var strokes = canvasView.drawing.strokes
-        guard let lastStroke = strokes.last else { return false }
+        guard var targetStroke = strokes.last else {
+            clearPendingSnap()
+            return .unchanged
+        }
 
-        // Re-recognize directly on the finalized PKStroke points (exact PencilKit coordinate space),
-        // falling back to the live-recognized shape if needed.
-        let finalizedPoints = ShapeSnapEngine.extractPoints(from: lastStroke)
-        let finalShape = ShapeSnapEngine.recognize(points: finalizedPoints) ?? fallbackShape
+        var didModify = false
 
-        let snappedStroke = ShapeSnapEngine.makeSnappedStroke(for: finalShape, matching: lastStroke)
-        strokes[strokes.count - 1] = snappedStroke
-        canvasView.drawing = PKDrawing(strokes: strokes)
-        return true
+        // 2. Draw & Hold Shape Snap (if locked before lift)
+        if hasPendingCommit, let fallbackShape = pendingShape {
+            hasPendingCommit = false
+            pendingShape = nil
+            hidePreview()
+
+            let finalizedPoints = ShapeSnapEngine.extractPoints(from: targetStroke)
+            let finalShape = ShapeSnapEngine.recognize(points: finalizedPoints) ?? fallbackShape
+            targetStroke = ShapeSnapEngine.makeSnappedStroke(for: finalShape, matching: targetStroke)
+            strokes[strokes.count - 1] = targetStroke
+            didModify = true
+        }
+
+        // 3. Highlighter Straight-Line Lock
+        if activeTool == .highlighter,
+           toolPickerManager?.highlighterStraightLineLock == true,
+           !didModify {
+            if let straightened = StrokePatternTransformer.makeStraightHighlightStroke(from: targetStroke) {
+                targetStroke = straightened
+                strokes[strokes.count - 1] = targetStroke
+                didModify = true
+            }
+        }
+
+        // 4. Dashed Pen / Dotted Pen conversion to real PKDrawing strokes (lossless PDF export + erasable)
+        if activeTool == .dashedPen {
+            let dashed = StrokePatternTransformer.makeDashedStrokes(from: targetStroke)
+            if !dashed.isEmpty {
+                strokes.removeLast()
+                strokes.append(contentsOf: dashed)
+                didModify = true
+            }
+        } else if activeTool == .dottedPen {
+            let dotted = StrokePatternTransformer.makeDottedStrokes(from: targetStroke)
+            if !dotted.isEmpty {
+                strokes.removeLast()
+                strokes.append(contentsOf: dotted)
+                didModify = true
+            }
+        }
+
+        if didModify {
+            canvasView.drawing = PKDrawing(strokes: strokes)
+            return .modifiedDrawing
+        }
+        return .unchanged
+    }
+
+    func applyPendingSnapIfNeeded(on canvasView: PKCanvasView) -> Bool {
+        postProcessLatestStroke(on: canvasView, laserOverlay: nil) == .modifiedDrawing
     }
 }
+
+// MARK: - Dashed Pen, Dotted Pen & Straight Highlighter Stroke Transformer
+
+enum StrokePatternTransformer {
+    /// Splits a continuous `PKStroke` along arc length into evenly spaced dash `PKStroke` segments.
+    static func makeDashedStrokes(from stroke: PKStroke) -> [PKStroke] {
+        let pts = ShapeSnapEngine.extractPoints(from: stroke)
+        guard pts.count >= 2 else { return [] }
+
+        let baseWidth = medianStrokeWidth(stroke)
+        let dashLength = max(baseWidth * 3.8, 12.0)
+        let gapLength = max(baseWidth * 2.6, 8.5)
+        let resampled = resampleAlongArc(points: pts, step: 2.5)
+        guard resampled.count >= 2 else { return [] }
+
+        var segments: [[CGPoint]] = []
+        var currentSeg: [CGPoint] = [resampled[0]]
+        var inDash = true
+        var accum: CGFloat = 0
+
+        for i in 1..<resampled.count {
+            let prev = resampled[i - 1]
+            let curr = resampled[i]
+            let d = hypot(curr.x - prev.x, curr.y - prev.y)
+            accum += d
+
+            if inDash {
+                currentSeg.append(curr)
+                if accum >= dashLength {
+                    if currentSeg.count >= 2 {
+                        segments.append(currentSeg)
+                    }
+                    currentSeg = []
+                    inDash = false
+                    accum = 0
+                }
+            } else {
+                if accum >= gapLength {
+                    inDash = true
+                    accum = 0
+                    currentSeg = [curr]
+                }
+            }
+        }
+        if inDash && currentSeg.count >= 2 {
+            segments.append(currentSeg)
+        }
+
+        guard !segments.isEmpty else { return [stroke] }
+        return segments.map { buildStroke(points: $0, matching: stroke) }
+    }
+
+    /// Converts a continuous `PKStroke` along arc length into evenly spaced circular dot `PKStroke`s.
+    static func makeDottedStrokes(from stroke: PKStroke) -> [PKStroke] {
+        let pts = ShapeSnapEngine.extractPoints(from: stroke)
+        guard pts.count >= 2 else { return [] }
+
+        let baseWidth = medianStrokeWidth(stroke)
+        let dotSpacing = max(baseWidth * 2.7, 9.0)
+        let sampledCenters = resampleAlongArc(points: pts, step: dotSpacing)
+        guard !sampledCenters.isEmpty else { return [stroke] }
+
+        // Each dot is a micro 2-point stroke so PencilKit renders a crisp round dot matching ink & width
+        return sampledCenters.map { center in
+            let p1 = center
+            let p2 = CGPoint(x: center.x + 0.35, y: center.y + 0.15)
+            return buildStroke(points: [p1, p2], matching: stroke)
+        }
+    }
+
+    /// Snaps a Highlighter stroke cleanly into a straight strip (locking horizontal if within 6°).
+    static func makeStraightHighlightStroke(from stroke: PKStroke) -> PKStroke? {
+        let pts = ShapeSnapEngine.extractPoints(from: stroke)
+        guard let first = pts.first, let last = pts.last else { return nil }
+        let dist = hypot(last.x - first.x, last.y - first.y)
+        guard dist >= 16 else { return nil }
+
+        let dx = last.x - first.x
+        let dy = last.y - first.y
+        let angle = abs(atan2(dy, dx))
+        let horizontalThreshold: CGFloat = 6.0 * .pi / 180.0
+        let endPt: CGPoint
+        if angle <= horizontalThreshold || abs(angle - .pi) <= horizontalThreshold {
+            endPt = CGPoint(x: last.x, y: first.y)
+        } else {
+            endPt = last
+        }
+
+        return ShapeSnapEngine.makeSnappedStroke(
+            for: .line(start: first, end: endPt),
+            matching: stroke
+        )
+    }
+
+    private static func medianStrokeWidth(_ stroke: PKStroke) -> CGFloat {
+        guard stroke.path.count > 0 else { return 3.0 }
+        let widths = stroke.path.map { $0.size.width }.sorted()
+        return max(widths[widths.count / 2], 1.0)
+    }
+
+    private static func resampleAlongArc(points: [CGPoint], step: CGFloat) -> [CGPoint] {
+        guard let first = points.first, step > 0.5 else { return points }
+        var result: [CGPoint] = [first]
+        var remaining: CGFloat = step
+
+        for i in 1..<points.count {
+            var a = points[i - 1]
+            let b = points[i]
+            var segLen = hypot(b.x - a.x, b.y - a.y)
+            while segLen >= remaining && segLen > 0.001 {
+                let t = remaining / segLen
+                let nextPt = CGPoint(x: a.x + (b.x - a.x) * t, y: a.y + (b.y - a.y) * t)
+                result.append(nextPt)
+                a = nextPt
+                segLen -= remaining
+                remaining = step
+            }
+            remaining -= segLen
+        }
+        return result
+    }
+
+    private static func buildStroke(points: [CGPoint], matching template: PKStroke) -> PKStroke {
+        let midIdx = max(template.path.count / 2, 0)
+        let refSize: CGSize
+        let refOpacity: CGFloat
+        let refForce: CGFloat
+        let refAzimuth: CGFloat
+        let refAltitude: CGFloat
+
+        if template.path.count > 0 {
+            let pt = template.path[midIdx]
+            refSize = pt.size
+            refOpacity = pt.opacity
+            refForce = max(pt.force, 0.5)
+            refAzimuth = pt.azimuth
+            refAltitude = pt.altitude
+        } else {
+            refSize = CGSize(width: 3.0, height: 3.0)
+            refOpacity = 1.0
+            refForce = 1.0
+            refAzimuth = 0
+            refAltitude = .pi / 2
+        }
+
+        let controlPoints: [PKStrokePoint] = points.enumerated().map { idx, loc in
+            PKStrokePoint(
+                location: loc,
+                timeOffset: TimeInterval(idx) * 0.003,
+                size: refSize,
+                opacity: refOpacity,
+                force: refForce,
+                azimuth: refAzimuth,
+                altitude: refAltitude
+            )
+        }
+
+        let path = PKStrokePath(controlPoints: controlPoints, creationDate: Date())
+        return PKStroke(ink: template.ink, path: path, transform: .identity, mask: nil)
+    }
+}
+
+// MARK: - Ephemeral Fading Laser Pointer Overlay (~1.5s Glow Trail)
+
+@MainActor
+final class LaserPointerOverlayController {
+    private weak var hostLayer: CALayer?
+
+    func attach(to canvasView: PKCanvasView) {
+        self.hostLayer = canvasView.layer
+    }
+
+    func emitFadingTrail(
+        points: [CGPoint],
+        zoomScale: CGFloat,
+        color: UIColor,
+        lineWidth: CGFloat
+    ) {
+        guard let hostLayer, points.count >= 2 else { return }
+
+        let cgPath = CGMutablePath()
+        cgPath.move(to: CGPoint(x: points[0].x * zoomScale, y: points[0].y * zoomScale))
+        for p in points.dropFirst() {
+            cgPath.addLine(to: CGPoint(x: p.x * zoomScale, y: p.y * zoomScale))
+        }
+
+        let scaledWidth = max(lineWidth * zoomScale, 3.0)
+
+        let outerGlow = CAShapeLayer()
+        outerGlow.path = cgPath
+        outerGlow.fillColor = UIColor.clear.cgColor
+        outerGlow.strokeColor = color.withAlphaComponent(0.45).cgColor
+        outerGlow.lineWidth = scaledWidth * 2.1
+        outerGlow.lineCap = .round
+        outerGlow.lineJoin = .round
+        outerGlow.shadowColor = color.cgColor
+        outerGlow.shadowOpacity = 0.85
+        outerGlow.shadowRadius = 8
+        outerGlow.shadowOffset = .zero
+
+        let coreLine = CAShapeLayer()
+        coreLine.path = cgPath
+        coreLine.fillColor = UIColor.clear.cgColor
+        coreLine.strokeColor = UIColor.white.withAlphaComponent(0.92).cgColor
+        coreLine.lineWidth = max(scaledWidth * 0.55, 1.8)
+        coreLine.lineCap = .round
+        coreLine.lineJoin = .round
+
+        let container = CALayer()
+        container.addSublayer(outerGlow)
+        container.addSublayer(coreLine)
+        hostLayer.addSublayer(container)
+
+        let fade = CABasicAnimation(keyPath: "opacity")
+        fade.fromValue = 1.0
+        fade.toValue = 0.0
+        fade.duration = 1.5
+        fade.timingFunction = CAMediaTimingFunction(name: .easeIn)
+        fade.fillMode = .forwards
+        fade.isRemovedOnCompletion = false
+        container.add(fade, forKey: "niraLaserFade")
+
+        DispatchQueue.main.asyncAfter(deadline: .now() + 1.55) {
+            container.removeFromSuperlayer()
+        }
+    }
+}
+

@@ -46,6 +46,7 @@ struct DocumentEditorContainerView: View {
     let document: NoteDocument
     @Bindable var store: LibraryStore
     @Bindable var aiSettings: AISettingsStore
+    @Bindable var appSettings: AppSettingsStore
     let onClose: () -> Void
 
     @State private var primaryDocumentID: UUID
@@ -57,13 +58,15 @@ struct DocumentEditorContainerView: View {
     @State private var showImageFileImporter: Bool = false
     @State private var toolPickerManager = WorkspaceToolPickerManager()
 
-    // Gemini AI Drawer (Gemini Web + API Assistant)
+    // Right-Side Drawers: Gemini AI & University Portal Mini Browser
     @State private var isGeminiDrawerOpen: Bool = false
+    @State private var isPortalBrowserOpen: Bool = false
+    @State private var portalWidthRatio: CGFloat = 0.46
+    @State private var portalDragStartWidth: CGFloat?
     @State private var drawerContextVersion: Int = 0
 
-    // On-device Apple Translation + Vision OCR state (completely API-independent)
+    // On-device Apple Translation + Vision OCR state (for cropped region translation)
     @State private var regionTranslatePane: EditorPaneSlot?
-    @State private var activeFullPageTranslation: FullPageTranslationRequest?
     @State private var regionTranslationText: String = ""
     @State private var isRegionTranslationPresented: Bool = false
     @State private var isExtractingText: Bool = false
@@ -80,11 +83,13 @@ struct DocumentEditorContainerView: View {
         document: NoteDocument,
         store: LibraryStore,
         aiSettings: AISettingsStore,
+        appSettings: AppSettingsStore,
         onClose: @escaping () -> Void
     ) {
         self.document = document
         self.store = store
         self.aiSettings = aiSettings
+        self.appSettings = appSettings
         self.onClose = onClose
         _primaryDocumentID = State(initialValue: document.id)
     }
@@ -138,6 +143,56 @@ struct DocumentEditorContainerView: View {
                     .zIndex(20)
                 }
 
+                // Non-blocking Resizable Right-Side Mini University Portal Browser
+                if isPortalBrowserOpen {
+                    let totalW = max(outerGeometry.size.width, 320)
+                    let computedWidth = min(max(totalW * portalWidthRatio, 360), totalW - 48)
+                    HStack(spacing: 0) {
+                        // Left resize drag handle
+                        ZStack {
+                            Color(uiColor: .systemGroupedBackground).opacity(0.95)
+                            Capsule()
+                                .fill(Color.secondary.opacity(0.55))
+                                .frame(width: 4, height: 42)
+                        }
+                        .frame(width: 14)
+                        .contentShape(Rectangle())
+                        .gesture(
+                            DragGesture(minimumDistance: 1)
+                                .onChanged { value in
+                                    if portalDragStartWidth == nil {
+                                        portalDragStartWidth = computedWidth
+                                    }
+                                    let baseW = portalDragStartWidth ?? computedWidth
+                                    let newW = baseW - value.translation.width
+                                    portalWidthRatio = min(max(newW / totalW, 0.34), 0.78)
+                                }
+                                .onEnded { _ in
+                                    portalDragStartWidth = nil
+                                }
+                        )
+
+                        UniversityPortalBrowserView(
+                            appSettings: appSettings,
+                            store: store,
+                            onImportedPDF: { importedDoc in
+                                // Offer seamless Split View opening if desired; keep user notified
+                                if isSplitViewActive && secondaryDocumentID == nil {
+                                    secondaryDocumentID = importedDoc.id
+                                }
+                            },
+                            onClose: {
+                                withAnimation(.easeInOut(duration: 0.22)) {
+                                    isPortalBrowserOpen = false
+                                }
+                            }
+                        )
+                    }
+                    .frame(width: computedWidth)
+                    .transition(.move(edge: .trailing))
+                    .zIndex(21)
+                }
+
                 // On-device text extraction / OCR progress overlay
                 if isExtractingText {
                     ZStack {
@@ -155,33 +210,6 @@ struct DocumentEditorContainerView: View {
                     }
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
                     .zIndex(25)
-                }
-
-                // Floating On-Device Full-Page Apple Translation Panel
-                if let translationRequest = activeFullPageTranslation {
-                    ZStack {
-                        Color.black.opacity(0.28)
-                            .ignoresSafeArea()
-                            .onTapGesture {
-                                activeFullPageTranslation = nil
-                            }
-
-                        TranslationPopoverView(
-                            request: translationRequest,
-                            aiSettings: aiSettings,
-                            onSelectRegionTranslate: {
-                                activeFullPageTranslation = nil
-                                startRegionTranslation(in: targetPaneSlotForTools)
-                            },
-                            onDismiss: {
-                                activeFullPageTranslation = nil
-                            }
-                        )
-                        .padding(24)
-                    }
-                    .frame(maxWidth: .infinity, maxHeight: .infinity)
-                    .transition(.opacity)
-                    .zIndex(30)
                 }
             }
         }
@@ -216,7 +244,11 @@ struct DocumentEditorContainerView: View {
                 .presentationDetents([.medium, .large])
 
             case .settings:
-                SettingsView(aiSettings: aiSettings)
+                SettingsView(
+                    appSettings: appSettings,
+                    store: store,
+                    aiSettings: aiSettings
+                )
 
             case .photoLibrary:
                 PhotosLibraryPickerView(
@@ -266,14 +298,26 @@ struct DocumentEditorContainerView: View {
             Text(translationNoticeMessage ?? "")
         }
         .onAppear {
+            syncToolSettings()
             toolPickerManager.onRequestInsertMedia = { source in
                 handleInsertMediaRequest(source)
             }
+        }
+        .onChange(of: appSettings.pencilDoubleTapAction) { _, _ in
+            syncToolSettings()
+        }
+        .onChange(of: appSettings.drawAndHoldEnabled) { _, _ in
+            syncToolSettings()
         }
         .onDisappear {
             toolPickerManager.onRequestInsertMedia = nil
             toolPickerManager.hideAll()
         }
+    }
+
+    private func syncToolSettings() {
+        toolPickerManager.pencilDoubleTapAction = appSettings.pencilDoubleTapAction
+        toolPickerManager.drawAndHoldEnabled = appSettings.drawAndHoldEnabled
     }
 
     // MARK: - Split Workspace Layout
@@ -408,36 +452,18 @@ struct DocumentEditorContainerView: View {
 
             Spacer(minLength: 6)
 
-            // On-Device Apple Translate Menu (works completely without API key)
-            Menu {
-                Button {
-                    startRegionTranslation(in: targetPaneSlotForTools)
-                } label: {
-                    Label("Aktif Panelde Bölge Seçerek Çevir", systemImage: "crop")
-                }
-
-                Button {
-                    startFullPageTranslation(in: targetPaneSlotForTools)
-                } label: {
-                    Label("Aktif Sayfanın Tamamını Çevir", systemImage: "doc.text")
-                }
-
-                Divider()
-
-                Picker("Hedef Dil", selection: $aiSettings.targetTranslationLanguage) {
-                    ForEach(TranslationLanguage.allCases) { lang in
-                        Text(lang.displayName).tag(lang)
-                    }
-                }
+            // Mini University Portal Browser Toggle
+            Button {
+                togglePortalBrowser()
             } label: {
-                Image(systemName: "globe")
+                Image(systemName: "graduationcap")
                     .font(.body.weight(.medium))
                     .frame(width: 30, height: 30)
             }
             .buttonStyle(.bordered)
             .controlSize(.small)
-            .tint(regionTranslatePane != nil ? Color.accentColor : nil)
-            .help("Yerel Cihaz İçi Çeviri (API Gerektirmez)")
+            .tint(isPortalBrowserOpen ? Color.accentColor : nil)
+            .help("Mini Tarayıcı (Üniversite Portalı)")
 
             // Gemini AI Drawer Toggle
             Button {
@@ -467,22 +493,14 @@ struct DocumentEditorContainerView: View {
             Button {
                 store.pencilOnlyMode.toggle()
             } label: {
-                HStack(spacing: 5) {
-                    Image(systemName: store.pencilOnlyMode ? "applepencil.tip" : "hand.draw")
-                    Text(store.pencilOnlyMode ? "Sadece Kalem" : "Kalem + Parmak")
-                        .font(.caption.weight(.semibold))
-                }
-                .padding(.horizontal, 9)
-                .padding(.vertical, 6)
-                .background(
-                    Capsule()
-                        .fill(
-                            store.pencilOnlyMode
-                                ? Color.accentColor
-                                : Color(uiColor: .secondarySystemFill)
-                        )
-                )
-                .foregroundStyle(store.pencilOnlyMode ? Color.white : Color.primary)
+                Image(systemName: store.pencilOnlyMode ? "applepencil.tip" : "hand.draw")
+                    .font(.body.weight(.medium))
+                    .frame(width: 30, height: 30)
+                    .background(
+                        RoundedRectangle(cornerRadius: 7, style: .continuous)
+                            .fill(store.pencilOnlyMode ? Color.accentColor : Color(uiColor: .secondarySystemFill))
+                    )
+                    .foregroundStyle(store.pencilOnlyMode ? Color.white : Color.primary)
             }
             .buttonStyle(.plain)
             .help("Sadece Apple Pencil ile Çiz modunu aç/kapat")
@@ -562,16 +580,15 @@ struct DocumentEditorContainerView: View {
                     paneSlot: slot,
                     isSplitMode: isSplitMode,
                     isGeminiDrawerOpen: isGeminiDrawerOpen,
+                    isPortalBrowserOpen: isPortalBrowserOpen,
                     isRegionTranslateActive: regionTranslatePane == slot,
                     toolPickerManager: toolPickerManager,
                     onClose: onClose,
                     onToggleSplitView: toggleSplitView,
                     onToggleGeminiDrawer: toggleGeminiDrawer,
+                    onTogglePortalBrowser: togglePortalBrowser,
                     onStartRegionTranslate: {
                         startRegionTranslation(in: slot)
-                    },
-                    onTranslateFullPage: {
-                        startFullPageTranslation(in: slot)
                     },
                     onRegisterPaneContext: { registeredSlot, context in
                         paneContextRegistry.register(context, for: registeredSlot)
@@ -601,16 +618,15 @@ struct DocumentEditorContainerView: View {
                     paneSlot: slot,
                     isSplitMode: isSplitMode,
                     isGeminiDrawerOpen: isGeminiDrawerOpen,
+                    isPortalBrowserOpen: isPortalBrowserOpen,
                     isRegionTranslateActive: regionTranslatePane == slot,
                     toolPickerManager: toolPickerManager,
                     onClose: onClose,
                     onToggleSplitView: toggleSplitView,
                     onToggleGeminiDrawer: toggleGeminiDrawer,
+                    onTogglePortalBrowser: togglePortalBrowser,
                     onStartRegionTranslate: {
                         startRegionTranslation(in: slot)
-                    },
-                    onTranslateFullPage: {
-                        startFullPageTranslation(in: slot)
                     },
                     onRegisterPaneContext: { registeredSlot, context in
                         paneContextRegistry.register(context, for: registeredSlot)
@@ -641,7 +657,7 @@ struct DocumentEditorContainerView: View {
         }
     }
 
-    // MARK: - Split View, AI & Local Translation Actions
+    // MARK: - Split View, Drawers & Local Translation Actions
 
     private func toggleSplitView() {
         regionTranslatePane = nil
@@ -674,12 +690,23 @@ struct DocumentEditorContainerView: View {
 
     private func toggleGeminiDrawer() {
         withAnimation(.easeInOut(duration: 0.22)) {
+            if !isGeminiDrawerOpen {
+                isPortalBrowserOpen = false
+            }
             isGeminiDrawerOpen.toggle()
         }
     }
 
+    private func togglePortalBrowser() {
+        withAnimation(.easeInOut(duration: 0.22)) {
+            if !isPortalBrowserOpen {
+                isGeminiDrawerOpen = false
+            }
+            isPortalBrowserOpen.toggle()
+        }
+    }
+
     private func startRegionTranslation(in slot: EditorPaneSlot) {
-        // Completely local (Vision OCR + Apple Translation) — no API key required
         regionTranslatePane = slot
     }
 
@@ -698,31 +725,6 @@ struct DocumentEditorContainerView: View {
             } else {
                 regionTranslationText = trimmed
                 isRegionTranslationPresented = true
-            }
-        }
-    }
-
-    private func startFullPageTranslation(in slot: EditorPaneSlot) {
-        // Completely local (PDFPage.string / Vision OCR + Apple TranslationSession) — no API key required
-        regionTranslatePane = nil
-        guard let context = paneContextRegistry.context(for: slot) ?? activePaneContext else { return }
-
-        extractionProgressLabel = "Sayfa metni çıkarılıyor..."
-        isExtractingText = true
-
-        Task {
-            let extracted = await context.extractPageText()
-            isExtractingText = false
-
-            if let extracted, !extracted.paragraphs.isEmpty {
-                withAnimation(.easeInOut(duration: 0.18)) {
-                    activeFullPageTranslation = FullPageTranslationRequest(
-                        extracted: extracted,
-                        sourceLabel: context.pageLabel
-                    )
-                }
-            } else {
-                translationNoticeMessage = "Bu sayfada çevrilecek okunabilir metin bulunamadı."
             }
         }
     }

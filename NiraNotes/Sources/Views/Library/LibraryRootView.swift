@@ -24,6 +24,7 @@ private enum LibraryModalSheet: Identifiable {
 struct LibraryRootView: View {
     @Bindable var store: LibraryStore
     @Bindable var aiSettings: AISettingsStore
+    @Bindable var appSettings: AppSettingsStore
     @Binding var pendingOpenURL: URL?
 
     @State private var selectedDestination: SidebarDestination? = .allDocuments
@@ -287,12 +288,18 @@ struct LibraryRootView: View {
         .sheet(item: $activeSheet, onDismiss: handleSheetDismiss) { sheet in
             switch sheet {
             case .settings:
-                SettingsView(aiSettings: aiSettings)
+                SettingsView(
+                    appSettings: appSettings,
+                    store: store,
+                    aiSettings: aiSettings
+                )
 
             case .newNotebook:
                 NewNotebookSheet(
                     folders: store.folders,
-                    initialFolderID: currentFolderID
+                    initialFolderID: currentFolderID,
+                    initialColor: appSettings.defaultPaperColor,
+                    initialTemplate: appSettings.defaultPaperTemplate
                 ) { title, folderID, color, template, orientation in
                     let newDoc = store.createNotebook(
                         title: title,
@@ -323,6 +330,7 @@ struct LibraryRootView: View {
                 document: doc,
                 store: store,
                 aiSettings: aiSettings,
+                appSettings: appSettings,
                 onClose: {
                     activeDocument = nil
                 }

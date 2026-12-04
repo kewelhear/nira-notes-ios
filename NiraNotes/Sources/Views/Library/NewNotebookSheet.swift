@@ -19,12 +19,16 @@ struct NewNotebookSheet: View {
     init(
         folders: [NoteFolder],
         initialFolderID: UUID?,
+        initialColor: PaperColor = .white,
+        initialTemplate: PaperTemplate = .lined,
         onCreate: @escaping (String, UUID?, PaperColor, PaperTemplate, PageOrientation) -> Void
     ) {
         self.folders = folders
         self.initialFolderID = initialFolderID
         self.onCreate = onCreate
         _selectedFolderID = State(initialValue: initialFolderID)
+        _selectedColor = State(initialValue: initialColor)
+        _selectedTemplate = State(initialValue: initialTemplate)
     }
 
     var body: some View {

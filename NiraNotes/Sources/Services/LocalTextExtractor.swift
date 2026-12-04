@@ -4,9 +4,162 @@ import PDFKit
 import UIKit
 import Vision
 
+struct RecognizedTextBlock: Identifiable, Hashable, Sendable {
+    let id: UUID
+    let text: String
+    /// Normalized rect in top-left origin [0...1] matching SwiftUI / UIKit page coordinates.
+    let normalizedRect: CGRect
+
+    init(id: UUID = UUID(), text: String, normalizedRect: CGRect) {
+        self.id = id
+        self.text = text
+        self.normalizedRect = normalizedRect
+    }
+}
+
+struct PositionedPageText: Sendable {
+    let blocks: [RecognizedTextBlock]
+    let detectedLanguageCode: String?
+}
+
 /// On-device text extraction engine using `PDFPage.string` and Apple `Vision` (`VNRecognizeTextRequest`).
 /// Works completely offline without any API key or network call.
 enum LocalTextExtractor {
+    /// Extracts positioned text blocks (with top-left normalized bounding boxes) from a PDF page for in-place overlay translation.
+    @MainActor
+    static func extractPositionedBlocksForPDF(
+        document: NoteDocument,
+        pageIndex: Int,
+        store: LibraryStore
+    ) async -> PositionedPageText? {
+        guard let pageImage = await PageSnapshotRenderer.renderPDFPage(
+            document: document,
+            pageIndex: pageIndex,
+            store: store,
+            scale: 2.0
+        ) else {
+            return nil
+        }
+        let result = await extractPositionedBlocks(from: pageImage)
+        return result.blocks.isEmpty ? nil : result
+    }
+
+    /// Extracts positioned text blocks (with top-left normalized bounding boxes) from a Notebook page for in-place overlay translation.
+    @MainActor
+    static func extractPositionedBlocksForNotebook(
+        document: NoteDocument,
+        pageID: UUID,
+        store: LibraryStore
+    ) async -> PositionedPageText? {
+        guard let pageImage = await PageSnapshotRenderer.renderNotebookPage(
+            document: document,
+            pageID: pageID,
+            store: store,
+            scale: 2.0
+        ) else {
+            return nil
+        }
+        let result = await extractPositionedBlocks(from: pageImage)
+        return result.blocks.isEmpty ? nil : result
+    }
+
+    /// Runs `VNRecognizeTextRequest` off the Main Thread and returns positioned text blocks in top-left [0...1] coordinates.
+    static func extractPositionedBlocks(from image: UIImage) async -> PositionedPageText {
+        guard let cgImage = image.cgImage else {
+            return PositionedPageText(blocks: [], detectedLanguageCode: nil)
+        }
+
+        return await Task.detached(priority: .userInitiated) {
+            let request = VNRecognizeTextRequest()
+            request.recognitionLevel = .accurate
+            request.usesLanguageCorrection = true
+            request.automaticallyDetectsLanguage = true
+
+            let handler = VNImageRequestHandler(cgImage: cgImage, options: [:])
+            do {
+                try handler.perform([request])
+            } catch {
+                return PositionedPageText(blocks: [], detectedLanguageCode: nil)
+            }
+
+            guard let observations = request.results, !observations.isEmpty else {
+                return PositionedPageText(blocks: [], detectedLanguageCode: nil)
+            }
+
+            struct RawLine {
+                let text: String
+                let topLeftRect: CGRect
+            }
+
+            // Convert Vision's bottom-left normalized rect to UIKit/SwiftUI top-left normalized rect
+            let rawLines: [RawLine] = observations.compactMap { obs in
+                guard let top = obs.topCandidates(1).first else { return nil }
+                let trimmed = top.string.trimmingCharacters(in: .whitespacesAndNewlines)
+                guard !trimmed.isEmpty else { return nil }
+                let vb = obs.boundingBox
+                let tlRect = CGRect(
+                    x: max(0, min(vb.minX, 1)),
+                    y: max(0, min(1.0 - vb.maxY, 1)),
+                    width: max(0.01, min(vb.width, 1.0 - vb.minX)),
+                    height: max(0.01, min(vb.height, 1.0))
+                )
+                return RawLine(text: trimmed, topLeftRect: tlRect)
+            }
+            .sorted { lhs, rhs in
+                let avgH = (lhs.topLeftRect.height + rhs.topLeftRect.height) * 0.5
+                if abs(lhs.topLeftRect.midY - rhs.topLeftRect.midY) < max(avgH * 0.45, 0.008) {
+                    return lhs.topLeftRect.minX < rhs.topLeftRect.minX
+                }
+                return lhs.topLeftRect.minY < rhs.topLeftRect.minY
+            }
+
+            // Group tightly stacked lines in the same column into clean paragraph blocks for natural translations
+            var blocks: [RecognizedTextBlock] = []
+            var bufferTexts: [String] = []
+            var bufferRect: CGRect?
+
+            for line in rawLines {
+                if let currentRect = bufferRect {
+                    let verticalGap = line.topLeftRect.minY - currentRect.maxY
+                    let similarColumn = abs(line.topLeftRect.minX - currentRect.minX) < 0.14
+                        || line.topLeftRect.intersects(currentRect.insetBy(dx: -0.04, dy: -line.topLeftRect.height * 1.1))
+                    let closeVertically = verticalGap >= -line.topLeftRect.height * 0.4
+                        && verticalGap <= max(line.topLeftRect.height * 0.95, 0.018)
+
+                    if similarColumn && closeVertically && bufferTexts.count < 6 {
+                        bufferTexts.append(line.text)
+                        bufferRect = currentRect.union(line.topLeftRect)
+                        continue
+                    } else {
+                        blocks.append(
+                            RecognizedTextBlock(
+                                text: joinWrappedLines(bufferTexts),
+                                normalizedRect: currentRect
+                            )
+                        )
+                        bufferTexts = []
+                        bufferRect = nil
+                    }
+                }
+
+                bufferTexts = [line.text]
+                bufferRect = line.topLeftRect
+            }
+
+            if let currentRect = bufferRect, !bufferTexts.isEmpty {
+                blocks.append(
+                    RecognizedTextBlock(
+                        text: joinWrappedLines(bufferTexts),
+                        normalizedRect: currentRect
+                    )
+                )
+            }
+
+            let combined = blocks.map(\.text).joined(separator: "\n")
+            let detected = detectDominantLanguageCode(in: combined)
+            return PositionedPageText(blocks: blocks, detectedLanguageCode: detected)
+        }.value
+    }
     /// Extracts paragraph-structured text from a PDF page via `PDFPage.string`, automatically falling back
     /// to Apple Vision OCR when the page is scanned/image-based or handwritten.
     @MainActor

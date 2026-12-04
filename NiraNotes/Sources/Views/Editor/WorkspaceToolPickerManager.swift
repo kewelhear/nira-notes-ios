@@ -15,7 +15,12 @@ enum DrawingToolKind: String, CaseIterable, Identifiable, Sendable {
     case fountain
     case fineliner
     case pencil
+    case crayon
+    case watercolor
+    case dashedPen
+    case dottedPen
     case highlighter
+    case laserPointer
     case eraser
     case lasso
 
@@ -23,11 +28,16 @@ enum DrawingToolKind: String, CaseIterable, Identifiable, Sendable {
 
     var displayName: String {
         switch self {
-        case .ballpoint: return "Tükenmez"
-        case .fountain: return "Dolma"
-        case .fineliner: return "Teknik"
-        case .pencil: return "Kurşun"
-        case .highlighter: return "Fosforlu"
+        case .ballpoint: return "Tükenmez Kalem"
+        case .fountain: return "Dolma Kalem"
+        case .fineliner: return "Teknik Kalem"
+        case .pencil: return "Kurşun Kalem"
+        case .crayon: return "Pastel Boya"
+        case .watercolor: return "Fırça / Suluboya"
+        case .dashedPen: return "Kesikli Çizgi"
+        case .dottedPen: return "Noktalı Çizgi"
+        case .highlighter: return "Fosforlu Kalem"
+        case .laserPointer: return "Lazer İşaretçi"
         case .eraser: return "Silgi"
         case .lasso: return "Kement"
         }
@@ -39,17 +49,33 @@ enum DrawingToolKind: String, CaseIterable, Identifiable, Sendable {
         case .fountain: return "pencil.tip"
         case .fineliner: return "scribble"
         case .pencil: return "pencil"
+        case .crayon: return "scribble.variable"
+        case .watercolor: return "paintbrush.pointed.fill"
+        case .dashedPen: return "line.horizontal.3"
+        case .dottedPen: return "ellipsis"
         case .highlighter: return "highlighter"
-        case .eraser: return "eraser"
+        case .laserPointer: return "wand.and.rays"
+        case .eraser: return "eraser.fill"
         case .lasso: return "lasso"
         }
     }
 
     var isInkingTool: Bool {
         switch self {
-        case .ballpoint, .fountain, .fineliner, .pencil, .highlighter:
+        case .ballpoint, .fountain, .fineliner, .pencil, .crayon, .watercolor,
+             .dashedPen, .dottedPen, .highlighter, .laserPointer:
             return true
         case .eraser, .lasso:
+            return false
+        }
+    }
+
+    var supportsDrawAndHold: Bool {
+        switch self {
+        case .ballpoint, .fountain, .fineliner, .pencil, .crayon, .watercolor,
+             .dashedPen, .dottedPen, .highlighter:
+            return true
+        case .laserPointer, .eraser, .lasso:
             return false
         }
     }
@@ -60,7 +86,12 @@ enum DrawingToolKind: String, CaseIterable, Identifiable, Sendable {
         case .fountain: return .fountainPen
         case .fineliner: return .pen
         case .pencil: return .pencil
+        case .crayon: return .crayon
+        case .watercolor: return .watercolor
+        case .dashedPen: return .monoline
+        case .dottedPen: return .monoline
         case .highlighter: return .marker
+        case .laserPointer: return .monoline
         case .eraser, .lasso: return nil
         }
     }
@@ -71,7 +102,12 @@ enum DrawingToolKind: String, CaseIterable, Identifiable, Sendable {
         case .fountain: return 1.5...16.0
         case .fineliner: return 0.6...6.0
         case .pencil: return 1.5...16.0
+        case .crayon: return 4.0...28.0
+        case .watercolor: return 6.0...36.0
+        case .dashedPen: return 1.5...10.0
+        case .dottedPen: return 2.0...12.0
         case .highlighter: return 8.0...36.0
+        case .laserPointer: return 3.0...12.0
         case .eraser: return 6.0...48.0
         case .lasso: return 1.0...1.0
         }
@@ -83,7 +119,12 @@ enum DrawingToolKind: String, CaseIterable, Identifiable, Sendable {
         case .fountain: return [2.0, 3.8, 6.0, 9.0]
         case .fineliner: return [0.8, 1.3, 2.0, 3.2]
         case .pencil: return [2.0, 3.5, 6.0, 10.0]
+        case .crayon: return [6.0, 10.0, 16.0, 24.0]
+        case .watercolor: return [8.0, 14.0, 22.0, 32.0]
+        case .dashedPen: return [2.0, 3.5, 5.5, 8.0]
+        case .dottedPen: return [2.5, 4.0, 6.5, 9.5]
         case .highlighter: return [12.0, 18.0, 24.0, 32.0]
+        case .laserPointer: return [4.0, 6.0, 8.5, 11.0]
         case .eraser: return [8.0, 16.0, 28.0, 42.0]
         case .lasso: return []
         }
@@ -95,7 +136,12 @@ enum DrawingToolKind: String, CaseIterable, Identifiable, Sendable {
         case .fountain: return 3.8
         case .fineliner: return 1.3
         case .pencil: return 3.5
+        case .crayon: return 10.0
+        case .watercolor: return 14.0
+        case .dashedPen: return 3.2
+        case .dottedPen: return 4.0
         case .highlighter: return 18.0
+        case .laserPointer: return 6.0
         case .eraser: return 16.0
         case .lasso: return 1.0
         }
@@ -167,7 +213,7 @@ private final class WeakCanvasBox {
     }
 }
 
-/// Manages Nira Notes' embedded custom drawing toolbar state across single-pane and Split View editors
+/// Manages Nira Notes' embedded icon-first custom drawing toolbar state across single-pane and Split View editors
 /// without using Apple's floating `PKToolPicker`.
 @MainActor
 @Observable
@@ -179,6 +225,9 @@ final class WorkspaceToolPickerManager {
 
     var selectedTool: DrawingToolKind = .ballpoint {
         didSet {
+            if oldValue != selectedTool {
+                previousTool = oldValue
+            }
             if selectedTool != .eraser {
                 previousNonEraserTool = selectedTool
             }
@@ -186,7 +235,15 @@ final class WorkspaceToolPickerManager {
         }
     }
 
+    var previousTool: DrawingToolKind = .fountain
     var previousNonEraserTool: DrawingToolKind = .ballpoint
+
+    /// Straight-line lock option for the Highlighter tool.
+    var highlighterStraightLineLock: Bool = false
+
+    /// Synced from AppSettingsStore
+    var pencilDoubleTapAction: PencilDoubleTapAction = .switchToEraser
+    var drawAndHoldEnabled: Bool = true
 
     var eraserMode: EraserMode = .vector {
         didSet {
@@ -205,7 +262,12 @@ final class WorkspaceToolPickerManager {
         .fountain: DrawingToolKind.fountain.defaultWidth,
         .fineliner: DrawingToolKind.fineliner.defaultWidth,
         .pencil: DrawingToolKind.pencil.defaultWidth,
-        .highlighter: DrawingToolKind.highlighter.defaultWidth
+        .crayon: DrawingToolKind.crayon.defaultWidth,
+        .watercolor: DrawingToolKind.watercolor.defaultWidth,
+        .dashedPen: DrawingToolKind.dashedPen.defaultWidth,
+        .dottedPen: DrawingToolKind.dottedPen.defaultWidth,
+        .highlighter: DrawingToolKind.highlighter.defaultWidth,
+        .laserPointer: DrawingToolKind.laserPointer.defaultWidth
     ]
 
     private var toolColors: [DrawingToolKind: UIColor] = [
@@ -213,7 +275,12 @@ final class WorkspaceToolPickerManager {
         .fountain: PenColorPreset.standardPenPalette[1].uiColor,
         .fineliner: PenColorPreset.standardPenPalette[0].uiColor,
         .pencil: UIColor(red: 0.22, green: 0.23, blue: 0.26, alpha: 1.0),
-        .highlighter: PenColorPreset.highlighterPalette[0].uiColor
+        .crayon: PenColorPreset.standardPenPalette[4].uiColor,
+        .watercolor: PenColorPreset.standardPenPalette[5].uiColor,
+        .dashedPen: PenColorPreset.standardPenPalette[1].uiColor,
+        .dottedPen: PenColorPreset.standardPenPalette[3].uiColor,
+        .highlighter: PenColorPreset.highlighterPalette[0].uiColor,
+        .laserPointer: UIColor(red: 0.96, green: 0.16, blue: 0.20, alpha: 1.0)
     ]
 
     // Active pane undo/redo reflection for the embedded drawing bar
@@ -271,22 +338,31 @@ final class WorkspaceToolPickerManager {
         Color(uiColor: toolColors[tool] ?? PenColorPreset.standardPenPalette[0].uiColor)
     }
 
+    func uiColor(for tool: DrawingToolKind) -> UIColor {
+        toolColors[tool] ?? PenColorPreset.standardPenPalette[0].uiColor
+    }
+
     var currentPKTool: PKTool {
         pkTool(forWidthScale: 1.0)
     }
 
-    /// Builds a `PKTool` normalized by `widthScale` so PDFs with small point dimensions or high fit scales
-    /// draw crisp, accurately proportioned strokes matching the selected toolbar width.
     func pkTool(forWidthScale widthScale: CGFloat) -> PKTool {
         let safeScale = min(max(widthScale, 0.20), 2.5)
 
         switch selectedTool {
-        case .ballpoint, .fountain, .fineliner, .pencil:
+        case .ballpoint, .fountain, .fineliner, .pencil, .crayon, .dashedPen, .dottedPen:
             let inkType = selectedTool.inkType ?? .monoline
             let rawWidth = (toolWidths[selectedTool] ?? selectedTool.defaultWidth) * safeScale
             let clamped = min(max(rawWidth, 0.35), inkType.validWidthRange.upperBound)
             let opaqueColor = (toolColors[selectedTool] ?? .black).withAlphaComponent(1.0)
             return PKInkingTool(inkType, color: opaqueColor, width: clamped)
+
+        case .watercolor:
+            let inkType = PKInkingTool.InkType.watercolor
+            let rawWidth = (toolWidths[.watercolor] ?? DrawingToolKind.watercolor.defaultWidth) * safeScale
+            let clamped = min(max(rawWidth, 2.0), inkType.validWidthRange.upperBound)
+            let baseColor = toolColors[.watercolor] ?? PenColorPreset.standardPenPalette[5].uiColor
+            return PKInkingTool(inkType, color: baseColor.withAlphaComponent(0.75), width: clamped)
 
         case .highlighter:
             let inkType = PKInkingTool.InkType.marker
@@ -295,6 +371,13 @@ final class WorkspaceToolPickerManager {
             let baseColor = toolColors[.highlighter] ?? PenColorPreset.highlighterPalette[0].uiColor
             let translucentColor = baseColor.withAlphaComponent(0.38)
             return PKInkingTool(inkType, color: translucentColor, width: clamped)
+
+        case .laserPointer:
+            let inkType = PKInkingTool.InkType.monoline
+            let rawWidth = (toolWidths[.laserPointer] ?? DrawingToolKind.laserPointer.defaultWidth) * safeScale
+            let clamped = min(max(rawWidth, 2.0), inkType.validWidthRange.upperBound)
+            let baseColor = toolColors[.laserPointer] ?? UIColor(red: 0.96, green: 0.16, blue: 0.20, alpha: 1.0)
+            return PKInkingTool(inkType, color: baseColor.withAlphaComponent(0.92), width: clamped)
 
         case .eraser:
             let scaledEraserWidth = min(max(eraserWidth * safeScale, 2.0), 64.0)
@@ -308,11 +391,19 @@ final class WorkspaceToolPickerManager {
     // MARK: - Apple Pencil Double Tap
 
     func handlePencilDoubleTap() {
-        if selectedTool == .eraser {
-            selectedTool = previousNonEraserTool
-        } else {
-            previousNonEraserTool = selectedTool
-            selectedTool = .eraser
+        switch pencilDoubleTapAction {
+        case .disabled:
+            return
+        case .switchToEraser:
+            if selectedTool == .eraser {
+                selectedTool = previousNonEraserTool
+            } else {
+                previousNonEraserTool = selectedTool
+                selectedTool = .eraser
+            }
+        case .switchToLastTool:
+            let target = previousTool
+            selectedTool = target
         }
     }
 
@@ -358,7 +449,6 @@ final class WorkspaceToolPickerManager {
             registerCanvas(canvas, widthScale: 1.0)
         }
 
-        // Fast no-op when this canvas & pane are already focused so touches never churn SwiftUI state
         if focusedCanvas === canvas && activePane == pane {
             return
         }

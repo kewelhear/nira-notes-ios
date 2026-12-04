@@ -218,6 +218,7 @@ final class NiraPDFPageContainerView: UIView, PKCanvasViewDelegate {
     let pdfPageView = TiledPDFPageUIView()
     let imageLayerController = PageImageLayerController()
     let shapeSnapCoordinator = DrawHoldShapeCoordinator()
+    let laserOverlayController = LaserPointerOverlayController()
     private let loadingIndicator = UIActivityIndicatorView(style: .large)
 
     weak var toolPickerManager: WorkspaceToolPickerManager? {
@@ -303,6 +304,7 @@ final class NiraPDFPageContainerView: UIView, PKCanvasViewDelegate {
 
         // Draw & Hold automatic shape snap (Line, Circle/Ellipse, Rectangle/Square, Triangle)
         shapeSnapCoordinator.attach(to: canvasView, toolPickerManager: toolPickerManager)
+        laserOverlayController.attach(to: canvasView)
 
         loadingIndicator.translatesAutoresizingMaskIntoConstraints = false
         loadingIndicator.hidesWhenStopped = true
@@ -645,10 +647,17 @@ final class NiraPDFPageContainerView: UIView, PKCanvasViewDelegate {
     func canvasViewDrawingDidChange(_ canvasView: PKCanvasView) {
         guard !isLoadingPage, !isUpdatingFromCanvas else { return }
 
-        // If user held tip steady for ~0.45s, replace raw stroke with snapped geometric PKStroke
         isUpdatingFromCanvas = true
-        _ = shapeSnapCoordinator.applyPendingSnapIfNeeded(on: canvasView)
+        let result = shapeSnapCoordinator.postProcessLatestStroke(
+            on: canvasView,
+            laserOverlay: laserOverlayController
+        )
         isUpdatingFromCanvas = false
+
+        // Laser Pointer trails are ephemeral and never dirty or persist the page
+        if result == .ephemeralLaser {
+            return
+        }
 
         hasUnsavedChanges = true
         controller?.refreshUndoState()

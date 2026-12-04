@@ -502,6 +502,86 @@ final class LibraryStore {
         saveIndex()
     }
 
+    func updateNotebookPaper(
+        documentID: UUID,
+        template: PaperTemplate? = nil,
+        color: PaperColor? = nil
+    ) {
+        guard let docIndex = documents.firstIndex(where: { $0.id == documentID }),
+              documents[docIndex].kind == .notebook else {
+            return
+        }
+        var changed = false
+        if let template, documents[docIndex].paperTemplate != template {
+            documents[docIndex].paperTemplate = template
+            changed = true
+        }
+        if let color, documents[docIndex].paperColor != color {
+            documents[docIndex].paperColor = color
+            changed = true
+        }
+        if changed {
+            documents[docIndex].updatedAt = Date()
+            saveIndex()
+        }
+    }
+
+    /// Duplicates a notebook page along with its PencilKit drawing and placed image attachments.
+    @discardableResult
+    func duplicatePage(pageID: UUID, in documentID: UUID) -> NotebookPage? {
+        guard let docIndex = documents.firstIndex(where: { $0.id == documentID }),
+              documents[docIndex].kind == .notebook,
+              let sourceIndex = documents[docIndex].pages.firstIndex(where: { $0.id == pageID }) else {
+            return nil
+        }
+
+        let duplicatedPage = NotebookPage()
+        documents[docIndex].pages.insert(duplicatedPage, at: sourceIndex + 1)
+
+        // Copy drawing file if it exists
+        let srcDrawingURL = notebookDrawingURL(documentID: documentID, pageID: pageID)
+        let dstDrawingURL = notebookDrawingURL(documentID: documentID, pageID: duplicatedPage.id)
+        if fileManager.fileExists(atPath: srcDrawingURL.path) {
+            try? fileManager.copyItem(at: srcDrawingURL, to: dstDrawingURL)
+        }
+
+        // Duplicate image attachments metadata and image files so deleting one page never breaks the copy
+        let srcMetaURL = notebookImagesMetadataURL(documentID: documentID, pageID: pageID)
+        let dstMetaURL = notebookImagesMetadataURL(documentID: documentID, pageID: duplicatedPage.id)
+        let existingImages = Self.readPageImages(at: srcMetaURL)
+        if !existingImages.isEmpty {
+            let imagesDir = imagesDirectoryURL(for: documentID)
+            var copiedAttachments: [PageImageAttachment] = []
+            for item in existingImages {
+                let srcImg = imagesDir.appendingPathComponent(item.fileName)
+                let newFileName = "img_\(UUID().uuidString).jpg"
+                let dstImg = imagesDir.appendingPathComponent(newFileName)
+                if fileManager.fileExists(atPath: srcImg.path),
+                   (try? fileManager.copyItem(at: srcImg, to: dstImg)) != nil {
+                    copiedAttachments.append(
+                        PageImageAttachment(
+                            id: UUID(),
+                            fileName: newFileName,
+                            centerX: item.centerX,
+                            centerY: item.centerY,
+                            width: item.width,
+                            height: item.height,
+                            rotationRadians: item.rotationRadians,
+                            zIndex: item.zIndex
+                        )
+                    )
+                }
+            }
+            if !copiedAttachments.isEmpty {
+                savePageImagesMetadata(copiedAttachments, to: dstMetaURL, documentID: documentID)
+            }
+        }
+
+        documents[docIndex].updatedAt = Date()
+        saveIndex()
+        return duplicatedPage
+    }
+
     // MARK: - PencilKit Drawing Persistence
 
     nonisolated static func readDrawing(at url: URL) -> PKDrawing {
