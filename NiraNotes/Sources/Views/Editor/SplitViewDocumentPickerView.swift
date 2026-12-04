@@ -29,6 +29,7 @@ struct SplitViewDocumentPickerView: View {
     @State private var filter: SplitPickerFilter = .all
     @State private var selectedFolderID: UUID?
     @State private var showNewNotebookSheet: Bool = false
+    @State private var pendingCreatedDocument: NoteDocument?
 
     private var filteredDocuments: [NoteDocument] {
         store.documents
@@ -152,7 +153,14 @@ struct SplitViewDocumentPickerView: View {
             }
         }
         .background(Color(uiColor: .systemGroupedBackground))
-        .sheet(isPresented: $showNewNotebookSheet) {
+        .sheet(isPresented: $showNewNotebookSheet, onDismiss: {
+            if let created = pendingCreatedDocument {
+                pendingCreatedDocument = nil
+                DispatchQueue.main.async {
+                    onSelect(created)
+                }
+            }
+        }) {
             NewNotebookSheet(
                 folders: store.folders,
                 initialFolderID: selectedFolderID
@@ -164,7 +172,7 @@ struct SplitViewDocumentPickerView: View {
                     paperTemplate: template,
                     orientation: orientation
                 )
-                onSelect(created)
+                pendingCreatedDocument = created
             }
         }
     }

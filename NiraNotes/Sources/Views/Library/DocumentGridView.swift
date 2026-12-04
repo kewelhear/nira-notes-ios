@@ -274,11 +274,11 @@ private struct LibraryGridDropDelegate: DropDelegate {
             return
         }
 
-        // Otherwise live-reorder in the unified grid
+        // Otherwise live-reorder in memory without blocking main thread on disk I/O
         highlightedFolderID = nil
         withAnimation(.spring(response: 0.28, dampingFraction: 0.82)) {
             sortOrder = .custom
-            store.reorderGridItem(sourceID: sourceID, targetID: targetItem.id)
+            store.reorderGridItem(sourceID: sourceID, targetID: targetItem.id, persist: false)
         }
     }
 
@@ -319,7 +319,10 @@ private struct LibraryGridDropDelegate: DropDelegate {
     }
 
     private func handleCompletedDrop(sourceID: String) {
-        guard sourceID != targetItem.id else { return }
+        guard sourceID != targetItem.id else {
+            store.persistItemOrder()
+            return
+        }
 
         if case .folder(let targetFolder) = targetItem,
            let docID = LibraryGridItem.parseDocumentID(from: sourceID) {
@@ -331,7 +334,7 @@ private struct LibraryGridDropDelegate: DropDelegate {
 
         withAnimation(.spring(response: 0.28, dampingFraction: 0.82)) {
             sortOrder = .custom
-            store.reorderGridItem(sourceID: sourceID, targetID: targetItem.id)
+            store.reorderGridItem(sourceID: sourceID, targetID: targetItem.id, persist: true)
         }
     }
 }

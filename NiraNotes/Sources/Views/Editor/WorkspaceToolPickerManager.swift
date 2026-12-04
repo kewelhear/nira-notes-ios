@@ -220,10 +220,10 @@ final class WorkspaceToolPickerManager {
     var canUndoActivePane: Bool = false
     var canRedoActivePane: Bool = false
 
-    private var registeredCanvases: [ObjectIdentifier: WeakCanvasBox] = [:]
-    private weak var focusedCanvas: PKCanvasView?
-    private var paneUndoHandlers: [EditorPaneSlot: () -> Void] = [:]
-    private var paneRedoHandlers: [EditorPaneSlot: () -> Void] = [:]
+    @ObservationIgnored private var registeredCanvases: [ObjectIdentifier: WeakCanvasBox] = [:]
+    @ObservationIgnored private weak var focusedCanvas: PKCanvasView?
+    @ObservationIgnored private var paneUndoHandlers: [EditorPaneSlot: () -> Void] = [:]
+    @ObservationIgnored private var paneRedoHandlers: [EditorPaneSlot: () -> Void] = [:]
 
     var currentWidth: CGFloat {
         if selectedTool == .eraser {
@@ -236,10 +236,14 @@ final class WorkspaceToolPickerManager {
         let range = selectedTool.widthRange
         let clamped = min(max(newWidth, range.lowerBound), range.upperBound)
         if selectedTool == .eraser {
-            eraserWidth = clamped
+            if abs(eraserWidth - clamped) > 0.01 {
+                eraserWidth = clamped
+            }
         } else if selectedTool.isInkingTool {
-            toolWidths[selectedTool] = clamped
-            applyCurrentToolToAllCanvases()
+            if abs((toolWidths[selectedTool] ?? selectedTool.defaultWidth) - clamped) > 0.01 {
+                toolWidths[selectedTool] = clamped
+                applyCurrentToolToAllCanvases()
+            }
         }
     }
 
@@ -316,10 +320,13 @@ final class WorkspaceToolPickerManager {
         cleanupDeadCanvases()
         let key = ObjectIdentifier(canvas)
         if let existing = registeredCanvases[key] {
-            existing.widthScale = widthScale
-        } else {
-            registeredCanvases[key] = WeakCanvasBox(canvas, widthScale: widthScale)
+            if abs(existing.widthScale - widthScale) > 0.02 {
+                existing.widthScale = widthScale
+                canvas.tool = pkTool(forWidthScale: widthScale)
+            }
+            return
         }
+        registeredCanvases[key] = WeakCanvasBox(canvas, widthScale: widthScale)
         canvas.tool = pkTool(forWidthScale: widthScale)
     }
 
@@ -344,12 +351,35 @@ final class WorkspaceToolPickerManager {
     }
 
     func focus(canvas: PKCanvasView, in pane: EditorPaneSlot) {
-        activePane = pane
-        focusedCanvas = canvas
         let key = ObjectIdentifier(canvas)
-        let scale = registeredCanvases[key]?.widthScale ?? 1.0
-        registerCanvas(canvas, widthScale: scale)
-        refreshActiveUndoState()
+        if registeredCanvases[key] == nil {
+            registerCanvas(canvas, widthScale: 1.0)
+        }
+
+        // Fast no-op when this canvas & pane are already focused so touches never churn SwiftUI state
+        if focusedCanvas === canvas && activePane == pane {
+            return
+        }
+
+        focusedCanvas = canvas
+        let needsPaneUpdate = (activePane != pane)
+        let newUndo = canvas.undoManager?.canUndo ?? false
+        let newRedo = canvas.undoManager?.canRedo ?? false
+
+        if needsPaneUpdate || canUndoActivePane != newUndo || canRedoActivePane != newRedo {
+            DispatchQueue.main.async { [weak self] in
+                guard let self else { return }
+                if self.activePane != pane {
+                    self.activePane = pane
+                }
+                if self.canUndoActivePane != newUndo {
+                    self.canUndoActivePane = newUndo
+                }
+                if self.canRedoActivePane != newRedo {
+                    self.canRedoActivePane = newRedo
+                }
+            }
+        }
     }
 
     func registerUndoRedoHandlers(
@@ -362,9 +392,16 @@ final class WorkspaceToolPickerManager {
     }
 
     func updateUndoState(for pane: EditorPaneSlot, canUndo: Bool, canRedo: Bool) {
-        if activePane == pane {
-            canUndoActivePane = canUndo
-            canRedoActivePane = canRedo
+        guard activePane == pane else { return }
+        guard canUndoActivePane != canUndo || canRedoActivePane != canRedo else { return }
+        DispatchQueue.main.async { [weak self] in
+            guard let self, self.activePane == pane else { return }
+            if self.canUndoActivePane != canUndo {
+                self.canUndoActivePane = canUndo
+            }
+            if self.canRedoActivePane != canRedo {
+                self.canRedoActivePane = canRedo
+            }
         }
     }
 
@@ -399,13 +436,18 @@ final class WorkspaceToolPickerManager {
     }
 
     private func refreshActiveUndoState() {
-        guard let undoManager = focusedCanvas?.undoManager else {
-            canUndoActivePane = false
-            canRedoActivePane = false
-            return
+        let newUndo = focusedCanvas?.undoManager?.canUndo ?? false
+        let newRedo = focusedCanvas?.undoManager?.canRedo ?? false
+        guard canUndoActivePane != newUndo || canRedoActivePane != newRedo else { return }
+        DispatchQueue.main.async { [weak self] in
+            guard let self else { return }
+            if self.canUndoActivePane != newUndo {
+                self.canUndoActivePane = newUndo
+            }
+            if self.canRedoActivePane != newRedo {
+                self.canRedoActivePane = newRedo
+            }
         }
-        canUndoActivePane = undoManager.canUndo
-        canRedoActivePane = undoManager.canRedo
     }
 
     private func cleanupDeadCanvases() {

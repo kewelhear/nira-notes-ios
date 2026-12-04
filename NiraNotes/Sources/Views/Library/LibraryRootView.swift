@@ -7,6 +7,20 @@ enum SidebarDestination: Hashable {
     case folder(UUID)
 }
 
+private enum LibraryModalSheet: Identifiable {
+    case settings
+    case newNotebook
+    case newFolder
+
+    var id: String {
+        switch self {
+        case .settings: return "settings"
+        case .newNotebook: return "newNotebook"
+        case .newFolder: return "newFolder"
+        }
+    }
+}
+
 struct LibraryRootView: View {
     @Bindable var store: LibraryStore
     @Bindable var aiSettings: AISettingsStore
@@ -16,12 +30,12 @@ struct LibraryRootView: View {
     @State private var searchText: String = ""
     @State private var sortOrder: DocumentSortOrder = .custom
 
-    @State private var showNewNotebookSheet: Bool = false
-    @State private var showNewFolderSheet: Bool = false
+    @State private var activeSheet: LibraryModalSheet?
     @State private var showPDFImporter: Bool = false
-    @State private var showSettingsSheet: Bool = false
+    @State private var isImportingPDF: Bool = false
 
     @State private var activeDocument: NoteDocument?
+    @State private var pendingDocumentToOpen: NoteDocument?
     @State private var folderToRename: NoteFolder?
     @State private var renameFolderText: String = ""
     @State private var folderToDelete: NoteFolder?
@@ -107,170 +121,194 @@ struct LibraryRootView: View {
     }
 
     var body: some View {
-        NavigationSplitView {
-            List(selection: $selectedDestination) {
-                Section("Kütüphane") {
-                    NavigationLink(value: SidebarDestination.allDocuments) {
-                        sidebarRow(
-                            title: "Tüm Belgeler",
-                            systemImage: "doc.on.doc.fill",
-                            color: .accentColor,
-                            count: store.documents.count
-                        )
-                    }
-
-                    NavigationLink(value: SidebarDestination.favorites) {
-                        sidebarRow(
-                            title: "Favoriler",
-                            systemImage: "star.fill",
-                            color: .yellow,
-                            count: store.favoritesCount
-                        )
-                    }
-                }
-
-                Section {
-                    if store.folders.isEmpty {
-                        Button {
-                            showNewFolderSheet = true
-                        } label: {
-                            Label("İlk Klasörünüzü Ekleyin", systemImage: "folder.badge.plus")
-                                .font(.subheadline)
-                                .foregroundStyle(.secondary)
+        ZStack {
+            NavigationSplitView {
+                List(selection: $selectedDestination) {
+                    Section("Kütüphane") {
+                        NavigationLink(value: SidebarDestination.allDocuments) {
+                            sidebarRow(
+                                title: "Tüm Belgeler",
+                                systemImage: "doc.on.doc.fill",
+                                color: .accentColor,
+                                count: store.documents.count
+                            )
                         }
-                    } else {
-                        ForEach(store.folders) { folder in
-                            NavigationLink(value: SidebarDestination.folder(folder.id)) {
-                                sidebarRow(
-                                    title: folder.name,
-                                    systemImage: "folder.fill",
-                                    color: folder.color.swiftUIColor,
-                                    count: store.documentCount(in: folder.id)
-                                )
-                            }
-                            .contextMenu {
-                                Button {
-                                    renameFolderText = folder.name
-                                    folderToRename = folder
-                                } label: {
-                                    Label("Yeniden Adlandır", systemImage: "pencil")
-                                }
 
-                                Menu("Renk Değiştir") {
-                                    ForEach(FolderColor.allCases) { color in
-                                        Button {
-                                            store.updateFolderColor(folder.id, to: color)
-                                        } label: {
-                                            Label(color.displayName, systemImage: "circle.fill")
+                        NavigationLink(value: SidebarDestination.favorites) {
+                            sidebarRow(
+                                title: "Favoriler",
+                                systemImage: "star.fill",
+                                color: .yellow,
+                                count: store.favoritesCount
+                            )
+                        }
+                    }
+
+                    Section {
+                        if store.folders.isEmpty {
+                            Button {
+                                presentSheet(.newFolder)
+                            } label: {
+                                Label("İlk Klasörünüzü Ekleyin", systemImage: "folder.badge.plus")
+                                    .font(.subheadline)
+                                    .foregroundStyle(.secondary)
+                            }
+                        } else {
+                            ForEach(store.folders) { folder in
+                                NavigationLink(value: SidebarDestination.folder(folder.id)) {
+                                    sidebarRow(
+                                        title: folder.name,
+                                        systemImage: "folder.fill",
+                                        color: folder.color.swiftUIColor,
+                                        count: store.documentCount(in: folder.id)
+                                    )
+                                }
+                                .contextMenu {
+                                    Button {
+                                        renameFolderText = folder.name
+                                        folderToRename = folder
+                                    } label: {
+                                        Label("Yeniden Adlandır", systemImage: "pencil")
+                                    }
+
+                                    Menu("Renk Değiştir") {
+                                        ForEach(FolderColor.allCases) { color in
+                                            Button {
+                                                store.updateFolderColor(folder.id, to: color)
+                                            } label: {
+                                                Label(color.displayName, systemImage: "circle.fill")
+                                            }
                                         }
                                     }
-                                }
 
-                                Divider()
+                                    Divider()
 
-                                Button(role: .destructive) {
-                                    folderToDelete = folder
-                                } label: {
-                                    Label("Klasörü Sil", systemImage: "trash")
+                                    Button(role: .destructive) {
+                                        folderToDelete = folder
+                                    } label: {
+                                        Label("Klasörü Sil", systemImage: "trash")
+                                    }
                                 }
-                            }
-                            .swipeActions(edge: .trailing, allowsFullSwipe: false) {
-                                Button(role: .destructive) {
-                                    folderToDelete = folder
-                                } label: {
-                                    Label("Sil", systemImage: "trash")
+                                .swipeActions(edge: .trailing, allowsFullSwipe: false) {
+                                    Button(role: .destructive) {
+                                        folderToDelete = folder
+                                    } label: {
+                                        Label("Sil", systemImage: "trash")
+                                    }
                                 }
                             }
                         }
+                    } header: {
+                        HStack {
+                            Text("Klasörler")
+                            Spacer()
+                            Button {
+                                presentSheet(.newFolder)
+                            } label: {
+                                Image(systemName: "plus")
+                                    .font(.caption.weight(.bold))
+                            }
+                            .buttonStyle(.plain)
+                            .accessibilityLabel("Yeni Klasör")
+                        }
                     }
-                } header: {
-                    HStack {
-                        Text("Klasörler")
-                        Spacer()
+                }
+                .listStyle(.sidebar)
+                .navigationTitle("Nira Notes")
+                .toolbar {
+                    ToolbarItemGroup(placement: .primaryAction) {
                         Button {
-                            showNewFolderSheet = true
+                            presentSheet(.settings)
                         } label: {
-                            Image(systemName: "plus")
-                                .font(.caption.weight(.bold))
+                            Label("Ayarlar", systemImage: "gearshape")
                         }
-                        .buttonStyle(.plain)
-                        .accessibilityLabel("Yeni Klasör")
-                    }
-                }
-            }
-            .listStyle(.sidebar)
-            .navigationTitle("Nira Notes")
-            .toolbar {
-                ToolbarItemGroup(placement: .primaryAction) {
-                    Button {
-                        showSettingsSheet = true
-                    } label: {
-                        Label("Ayarlar", systemImage: "gearshape")
-                    }
 
-                    Button {
-                        showNewFolderSheet = true
-                    } label: {
-                        Label("Yeni Klasör", systemImage: "folder.badge.plus")
+                        Button {
+                            presentSheet(.newFolder)
+                        } label: {
+                            Label("Yeni Klasör", systemImage: "folder.badge.plus")
+                        }
                     }
                 }
-            }
-        } detail: {
-            DocumentGridView(
-                title: currentTitle,
-                isInsideFolder: currentFolderID != nil,
-                items: unifiedGridItems,
-                store: store,
-                searchText: $searchText,
-                sortOrder: $sortOrder,
-                onNavigateBackToRoot: currentFolderID != nil ? {
-                    selectedDestination = .allDocuments
-                } : nil,
-                onOpenFolder: { folder in
-                    selectedDestination = .folder(folder.id)
-                },
-                onRenameFolder: { folder in
-                    renameFolderText = folder.name
-                    folderToRename = folder
-                },
-                onDeleteFolder: { folder in
-                    folderToDelete = folder
-                },
-                onOpenDocument: { doc in
-                    activeDocument = doc
-                },
-                onNewNotebook: {
-                    showNewNotebookSheet = true
-                },
-                onNewFolder: {
-                    showNewFolderSheet = true
-                },
-                onImportPDF: {
-                    showPDFImporter = true
-                }
-            )
-        }
-        .sheet(isPresented: $showSettingsSheet) {
-            SettingsView(aiSettings: aiSettings)
-        }
-        .sheet(isPresented: $showNewNotebookSheet) {
-            NewNotebookSheet(
-                folders: store.folders,
-                initialFolderID: currentFolderID
-            ) { title, folderID, color, template, orientation in
-                let newDoc = store.createNotebook(
-                    title: title,
-                    folderID: folderID,
-                    paperColor: color,
-                    paperTemplate: template,
-                    orientation: orientation
+            } detail: {
+                DocumentGridView(
+                    title: currentTitle,
+                    isInsideFolder: currentFolderID != nil,
+                    items: unifiedGridItems,
+                    store: store,
+                    searchText: $searchText,
+                    sortOrder: $sortOrder,
+                    onNavigateBackToRoot: currentFolderID != nil ? {
+                        selectedDestination = .allDocuments
+                    } : nil,
+                    onOpenFolder: { folder in
+                        selectedDestination = .folder(folder.id)
+                    },
+                    onRenameFolder: { folder in
+                        renameFolderText = folder.name
+                        folderToRename = folder
+                    },
+                    onDeleteFolder: { folder in
+                        folderToDelete = folder
+                    },
+                    onOpenDocument: { doc in
+                        openDocumentSafely(doc)
+                    },
+                    onNewNotebook: {
+                        presentSheet(.newNotebook)
+                    },
+                    onNewFolder: {
+                        presentSheet(.newFolder)
+                    },
+                    onImportPDF: {
+                        guard activeSheet == nil, activeDocument == nil else { return }
+                        showPDFImporter = true
+                    }
                 )
-                activeDocument = newDoc
+            }
+
+            if isImportingPDF {
+                ZStack {
+                    Color.black.opacity(0.20)
+                        .ignoresSafeArea()
+                    VStack(spacing: 12) {
+                        ProgressView()
+                            .controlSize(.large)
+                        Text("PDF içe aktarılıyor...")
+                            .font(.subheadline.weight(.semibold))
+                    }
+                    .padding(.horizontal, 28)
+                    .padding(.vertical, 22)
+                    .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
+                }
+                .transition(.opacity)
             }
         }
-        .sheet(isPresented: $showNewFolderSheet) {
-            NewFolderSheet { name, color in
-                _ = store.createFolder(name: name, color: color)
+        .sheet(item: $activeSheet, onDismiss: handleSheetDismiss) { sheet in
+            switch sheet {
+            case .settings:
+                SettingsView(aiSettings: aiSettings)
+
+            case .newNotebook:
+                NewNotebookSheet(
+                    folders: store.folders,
+                    initialFolderID: currentFolderID
+                ) { title, folderID, color, template, orientation in
+                    let newDoc = store.createNotebook(
+                        title: title,
+                        folderID: folderID,
+                        paperColor: color,
+                        paperTemplate: template,
+                        orientation: orientation
+                    )
+                    // Queue opening until sheet finishes dismissing to avoid iPadOS modal presentation deadlock
+                    pendingDocumentToOpen = newDoc
+                }
+
+            case .newFolder:
+                NewFolderSheet { name, color in
+                    _ = store.createFolder(name: name, color: color)
+                }
             }
         }
         .fileImporter(
@@ -354,6 +392,33 @@ struct LibraryRootView: View {
         }
     }
 
+    // MARK: - Safe Modal Presentation Helpers
+
+    private func presentSheet(_ sheet: LibraryModalSheet) {
+        guard activeDocument == nil, activeSheet == nil else { return }
+        activeSheet = sheet
+    }
+
+    private func openDocumentSafely(_ doc: NoteDocument) {
+        guard activeDocument == nil else { return }
+        if activeSheet != nil {
+            pendingDocumentToOpen = doc
+            activeSheet = nil
+        } else {
+            activeDocument = doc
+        }
+    }
+
+    private func handleSheetDismiss() {
+        guard let pending = pendingDocumentToOpen else { return }
+        pendingDocumentToOpen = nil
+        DispatchQueue.main.async {
+            if self.activeDocument == nil {
+                self.activeDocument = pending
+            }
+        }
+    }
+
     private func sidebarRow(title: String, systemImage: String, color: Color, count: Int) -> some View {
         HStack(spacing: 10) {
             Image(systemName: systemImage)
@@ -373,16 +438,26 @@ struct LibraryRootView: View {
     private func handlePDFImportResult(_ result: Result<[URL], Error>) {
         switch result {
         case .success(let urls):
-            var lastImported: NoteDocument?
-            for url in urls {
-                do {
-                    lastImported = try store.importPDF(from: url, into: currentFolderID)
-                } catch {
-                    store.errorMessage = "PDF içe aktarılamadı: \(error.localizedDescription)"
+            guard !urls.isEmpty else { return }
+            let targetFolderID = currentFolderID
+            isImportingPDF = true
+
+            Task {
+                var lastImported: NoteDocument?
+                for url in urls {
+                    do {
+                        lastImported = try await store.importPDFAsync(from: url, into: targetFolderID)
+                    } catch {
+                        store.errorMessage = "PDF içe aktarılamadı: \(error.localizedDescription)"
+                    }
                 }
-            }
-            if urls.count == 1, let doc = lastImported {
-                activeDocument = doc
+                isImportingPDF = false
+
+                if urls.count == 1, let doc = lastImported {
+                    // Brief yield so fileImporter's UIKit dismissal completes cleanly before fullScreenCover presents
+                    try? await Task.sleep(for: .milliseconds(160))
+                    openDocumentSafely(doc)
+                }
             }
         case .failure(let error):
             store.errorMessage = "Dosya seçimi başarısız oldu: \(error.localizedDescription)"
@@ -394,11 +469,18 @@ struct LibraryRootView: View {
             || (try? url.resourceValues(forKeys: [.contentTypeKey]).contentType?.conforms(to: .pdf)) == true else {
             return
         }
-        do {
-            let imported = try store.importPDF(from: url, into: currentFolderID)
-            activeDocument = imported
-        } catch {
-            store.errorMessage = "PDF açılamadı: \(error.localizedDescription)"
+        let targetFolderID = currentFolderID
+        isImportingPDF = true
+
+        Task {
+            do {
+                let imported = try await store.importPDFAsync(from: url, into: targetFolderID)
+                isImportingPDF = false
+                openDocumentSafely(imported)
+            } catch {
+                isImportingPDF = false
+                store.errorMessage = "PDF açılamadı: \(error.localizedDescription)"
+            }
         }
     }
 }

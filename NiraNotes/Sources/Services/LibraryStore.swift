@@ -127,7 +127,9 @@ final class LibraryStore {
             }
         }
 
-        itemOrder = cleaned
+        if itemOrder != cleaned {
+            itemOrder = cleaned
+        }
     }
 
     // MARK: - Custom Grid Ordering
@@ -136,7 +138,7 @@ final class LibraryStore {
         itemOrder.firstIndex(of: itemID) ?? Int.max
     }
 
-    func reorderGridItem(sourceID: String, targetID: String) {
+    func reorderGridItem(sourceID: String, targetID: String, persist: Bool = true) {
         guard sourceID != targetID else { return }
         reconcileItemOrder()
         guard let fromIndex = itemOrder.firstIndex(of: sourceID),
@@ -145,6 +147,12 @@ final class LibraryStore {
         }
         let moved = itemOrder.remove(at: fromIndex)
         itemOrder.insert(moved, at: toIndex)
+        if persist {
+            saveIndex()
+        }
+    }
+
+    func persistItemOrder() {
         saveIndex()
     }
 
@@ -326,6 +334,63 @@ final class LibraryStore {
         return document
     }
 
+    @discardableResult
+    func importPDFAsync(from sourceURL: URL, into folderID: UUID? = nil) async throws -> NoteDocument {
+        let docID = UUID()
+        let docDir = directoryURL(for: docID)
+        let annotationsDir = pdfAnnotationsDirectoryURL(for: docID)
+        let destinationURL = docDir.appendingPathComponent("source.pdf")
+
+        let pageCount: Int = try await Task.detached(priority: .userInitiated) {
+            let needsAccess = sourceURL.startAccessingSecurityScopedResource()
+            defer {
+                if needsAccess {
+                    sourceURL.stopAccessingSecurityScopedResource()
+                }
+            }
+
+            let fm = FileManager.default
+            try fm.createDirectory(at: docDir, withIntermediateDirectories: true)
+            try fm.createDirectory(at: annotationsDir, withIntermediateDirectories: true)
+
+            if fm.fileExists(atPath: destinationURL.path) {
+                try fm.removeItem(at: destinationURL)
+            }
+            try fm.copyItem(at: sourceURL, to: destinationURL)
+
+            guard let pdfDoc = PDFDocument(url: destinationURL) else {
+                try? fm.removeItem(at: docDir)
+                throw NSError(
+                    domain: "com.kewelhear.niranotes",
+                    code: 1001,
+                    userInfo: [NSLocalizedDescriptionKey: "Seçilen dosya geçerli bir PDF belgesi değil."]
+                )
+            }
+
+            return max(pdfDoc.pageCount, 1)
+        }.value
+
+        let rawTitle = sourceURL.deletingPathExtension().lastPathComponent
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        let title = rawTitle.isEmpty ? "PDF Belgesi" : rawTitle
+
+        let document = NoteDocument(
+            id: docID,
+            title: title,
+            kind: .pdf,
+            folderID: folderID,
+            pages: [],
+            pdfFileName: "source.pdf",
+            pdfPageCount: pageCount,
+            lastViewedPageIndex: 0
+        )
+
+        documents.insert(document, at: 0)
+        itemOrder.insert(LibraryGridItem.documentKey(document.id), at: 0)
+        saveIndex()
+        return document
+    }
+
     func deleteDocument(_ documentID: UUID) {
         let docDir = directoryURL(for: documentID)
         if fileManager.fileExists(atPath: docDir.path) {
@@ -412,14 +477,17 @@ final class LibraryStore {
 
     // MARK: - PencilKit Drawing Persistence
 
-    func loadNotebookDrawing(documentID: UUID, pageID: UUID) -> PKDrawing {
-        let url = notebookDrawingURL(documentID: documentID, pageID: pageID)
-        guard fileManager.fileExists(atPath: url.path),
+    nonisolated static func readDrawing(at url: URL) -> PKDrawing {
+        guard FileManager.default.fileExists(atPath: url.path),
               let data = try? Data(contentsOf: url),
               let drawing = try? PKDrawing(data: data) else {
             return PKDrawing()
         }
         return drawing
+    }
+
+    func loadNotebookDrawing(documentID: UUID, pageID: UUID) -> PKDrawing {
+        Self.readDrawing(at: notebookDrawingURL(documentID: documentID, pageID: pageID))
     }
 
     func saveNotebookDrawing(_ drawing: PKDrawing, documentID: UUID, pageID: UUID) {

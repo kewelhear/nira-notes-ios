@@ -12,7 +12,7 @@ final class GeminiWebController {
     var estimatedProgress: Double = 0
     var currentURLString: String = "https://gemini.google.com"
 
-    fileprivate weak var webView: WKWebView?
+    @ObservationIgnored fileprivate weak var webView: WKWebView?
 
     func goBack() {
         webView?.goBack()
@@ -90,23 +90,43 @@ struct GeminiWebRepresentable: UIViewRepresentable {
             observations = [
                 webView.observe(\.canGoBack, options: [.new]) { [weak self] _, change in
                     let value = change.newValue ?? false
-                    Task { @MainActor in self?.controller.canGoBack = value }
+                    Task { @MainActor in
+                        if let controller = self?.controller, controller.canGoBack != value {
+                            controller.canGoBack = value
+                        }
+                    }
                 },
                 webView.observe(\.canGoForward, options: [.new]) { [weak self] _, change in
                     let value = change.newValue ?? false
-                    Task { @MainActor in self?.controller.canGoForward = value }
+                    Task { @MainActor in
+                        if let controller = self?.controller, controller.canGoForward != value {
+                            controller.canGoForward = value
+                        }
+                    }
                 },
                 webView.observe(\.isLoading, options: [.new]) { [weak self] _, change in
                     let value = change.newValue ?? false
-                    Task { @MainActor in self?.controller.isLoading = value }
+                    Task { @MainActor in
+                        if let controller = self?.controller, controller.isLoading != value {
+                            controller.isLoading = value
+                        }
+                    }
                 },
                 webView.observe(\.estimatedProgress, options: [.new]) { [weak self] _, change in
                     let value = change.newValue ?? 0
-                    Task { @MainActor in self?.controller.estimatedProgress = value }
+                    Task { @MainActor in
+                        if let controller = self?.controller, abs(controller.estimatedProgress - value) > 0.01 {
+                            controller.estimatedProgress = value
+                        }
+                    }
                 },
                 webView.observe(\.url, options: [.new]) { [weak self] _, change in
                     if let urlString = change.newValue??.absoluteString {
-                        Task { @MainActor in self?.controller.currentURLString = urlString }
+                        Task { @MainActor in
+                            if let controller = self?.controller, controller.currentURLString != urlString {
+                                controller.currentURLString = urlString
+                            }
+                        }
                     }
                 }
             ]

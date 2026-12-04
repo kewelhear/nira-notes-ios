@@ -2,6 +2,40 @@ import SwiftUI
 import Translation
 import UIKit
 
+private enum EditorModalSheet: Identifiable {
+    case switchPane(EditorPaneSlot)
+    case settings
+
+    var id: String {
+        switch self {
+        case .switchPane(let slot): return "switchPane-\(slot.rawValue)"
+        case .settings: return "settings"
+        }
+    }
+}
+
+/// Non-observing reference registry for pane capture/translation closures so registering a pane
+/// never triggers full-tree SwiftUI body re-evaluation or `updateUIView` storms.
+@MainActor
+private final class PaneContextRegistry {
+    private var contexts: [EditorPaneSlot: EditorPaneContext] = [:]
+
+    func register(_ context: EditorPaneContext, for slot: EditorPaneSlot) {
+        contexts[slot] = context
+    }
+
+    func context(for slot: EditorPaneSlot) -> EditorPaneContext? {
+        contexts[slot]
+    }
+
+    func activeContext(isSplitView: Bool, activePane: EditorPaneSlot) -> EditorPaneContext? {
+        if isSplitView {
+            return contexts[activePane] ?? contexts[.primary]
+        }
+        return contexts[.primary]
+    }
+}
+
 struct DocumentEditorContainerView: View {
     let document: NoteDocument
     @Bindable var store: LibraryStore
@@ -13,12 +47,12 @@ struct DocumentEditorContainerView: View {
     @State private var isSplitViewActive: Bool = false
     @State private var splitRatio: CGFloat = 0.50
     @State private var dragStartRatio: CGFloat?
-    @State private var switchingPane: EditorPaneSlot?
+    @State private var activeModalSheet: EditorModalSheet?
     @State private var toolPickerManager = WorkspaceToolPickerManager()
 
     // Gemini AI Drawer (Gemini Web + API Assistant)
     @State private var isGeminiDrawerOpen: Bool = false
-    @State private var showSettingsSheet: Bool = false
+    @State private var drawerContextVersion: Int = 0
 
     // On-device Apple Translation + Vision OCR state (completely API-independent)
     @State private var regionTranslatePane: EditorPaneSlot?
@@ -29,7 +63,7 @@ struct DocumentEditorContainerView: View {
     @State private var extractionProgressLabel: String = "Metin çıkarılıyor..."
     @State private var translationNoticeMessage: String?
 
-    @State private var paneContexts: [EditorPaneSlot: EditorPaneContext] = [:]
+    @State private var paneContextRegistry = PaneContextRegistry()
 
     private let minSplitRatio: CGFloat = 0.30
     private let maxSplitRatio: CGFloat = 0.70
@@ -49,10 +83,11 @@ struct DocumentEditorContainerView: View {
     }
 
     private var activePaneContext: EditorPaneContext? {
-        if isSplitViewActive {
-            return paneContexts[toolPickerManager.activePane] ?? paneContexts[.primary]
-        }
-        return paneContexts[.primary]
+        _ = drawerContextVersion
+        return paneContextRegistry.activeContext(
+            isSplitView: isSplitViewActive,
+            activePane: toolPickerManager.activePane
+        )
     }
 
     private var targetPaneSlotForTools: EditorPaneSlot {
@@ -83,7 +118,7 @@ struct DocumentEditorContainerView: View {
                         aiSettings: aiSettings,
                         activePaneContext: activePaneContext,
                         onOpenSettings: {
-                            showSettingsSheet = true
+                            activeModalSheet = .settings
                         },
                         onClose: {
                             withAnimation(.easeInOut(duration: 0.22)) {
@@ -148,31 +183,34 @@ struct DocumentEditorContainerView: View {
             isPresented: $isRegionTranslationPresented,
             text: regionTranslationText
         )
-        .sheet(item: $switchingPane) { slot in
-            NavigationStack {
-                SplitViewDocumentPickerView(
-                    store: store,
-                    excludedDocumentID: slot == .primary ? secondaryDocumentID : primaryDocumentID,
-                    title: slot == .primary ? "Sol Panel Belgesi Seç" : "Sağ Panel Belgesi Seç",
-                    showsCloseButton: true,
-                    onSelect: { selectedDoc in
-                        if slot == .primary {
-                            primaryDocumentID = selectedDoc.id
-                        } else {
-                            secondaryDocumentID = selectedDoc.id
+        .sheet(item: $activeModalSheet) { sheet in
+            switch sheet {
+            case .switchPane(let slot):
+                NavigationStack {
+                    SplitViewDocumentPickerView(
+                        store: store,
+                        excludedDocumentID: slot == .primary ? secondaryDocumentID : primaryDocumentID,
+                        title: slot == .primary ? "Sol Panel Belgesi Seç" : "Sağ Panel Belgesi Seç",
+                        showsCloseButton: true,
+                        onSelect: { selectedDoc in
+                            if slot == .primary {
+                                primaryDocumentID = selectedDoc.id
+                            } else {
+                                secondaryDocumentID = selectedDoc.id
+                            }
+                            toolPickerManager.activePane = slot
+                            activeModalSheet = nil
+                        },
+                        onClose: {
+                            activeModalSheet = nil
                         }
-                        toolPickerManager.activePane = slot
-                        switchingPane = nil
-                    },
-                    onClose: {
-                        switchingPane = nil
-                    }
-                )
+                    )
+                }
+                .presentationDetents([.medium, .large])
+
+            case .settings:
+                SettingsView(aiSettings: aiSettings)
             }
-            .presentationDetents([.medium, .large])
-        }
-        .sheet(isPresented: $showSettingsSheet) {
-            SettingsView(aiSettings: aiSettings)
         }
         .alert("Çeviri Bilgisi", isPresented: Binding(
             get: { translationNoticeMessage != nil },
@@ -487,7 +525,12 @@ struct DocumentEditorContainerView: View {
                         startFullPageTranslation(in: slot)
                     },
                     onRegisterPaneContext: { registeredSlot, context in
-                        paneContexts[registeredSlot] = context
+                        paneContextRegistry.register(context, for: registeredSlot)
+                        if isGeminiDrawerOpen {
+                            DispatchQueue.main.async {
+                                drawerContextVersion &+= 1
+                            }
+                        }
                     },
                     onRegionCaptured: { croppedImage, _ in
                         handleCapturedRegionForLocalTranslation(croppedImage)
@@ -496,7 +539,7 @@ struct DocumentEditorContainerView: View {
                         regionTranslatePane = nil
                     },
                     onSwitchDocument: {
-                        switchingPane = slot
+                        activeModalSheet = .switchPane(slot)
                     },
                     onClosePane: slot == .secondary ? closeSplitView : nil
                 )
@@ -521,7 +564,12 @@ struct DocumentEditorContainerView: View {
                         startFullPageTranslation(in: slot)
                     },
                     onRegisterPaneContext: { registeredSlot, context in
-                        paneContexts[registeredSlot] = context
+                        paneContextRegistry.register(context, for: registeredSlot)
+                        if isGeminiDrawerOpen {
+                            DispatchQueue.main.async {
+                                drawerContextVersion &+= 1
+                            }
+                        }
                     },
                     onRegionCaptured: { croppedImage, _ in
                         handleCapturedRegionForLocalTranslation(croppedImage)
@@ -530,7 +578,7 @@ struct DocumentEditorContainerView: View {
                         regionTranslatePane = nil
                     },
                     onSwitchDocument: {
-                        switchingPane = slot
+                        activeModalSheet = .switchPane(slot)
                     },
                     onClosePane: slot == .secondary ? closeSplitView : nil
                 )
@@ -608,7 +656,7 @@ struct DocumentEditorContainerView: View {
     private func startFullPageTranslation(in slot: EditorPaneSlot) {
         // Completely local (PDFPage.string / Vision OCR + Apple TranslationSession) — no API key required
         regionTranslatePane = nil
-        guard let context = paneContexts[slot] ?? activePaneContext else { return }
+        guard let context = paneContextRegistry.context(for: slot) ?? activePaneContext else { return }
 
         extractionProgressLabel = "Sayfa metni çıkarılıyor..."
         isExtractingText = true

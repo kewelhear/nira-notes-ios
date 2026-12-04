@@ -12,7 +12,7 @@ final class PDFEditorController {
     var canUndo: Bool = false
     var canRedo: Bool = false
 
-    fileprivate weak var containerView: NiraPDFPageContainerView?
+    @ObservationIgnored fileprivate weak var containerView: NiraPDFPageContainerView?
 
     func goToPage(_ index: Int) {
         containerView?.loadPage(at: index, resetZoom: true)
@@ -29,14 +29,14 @@ final class PDFEditorController {
     func undo() {
         containerView?.requestFocus()
         containerView?.canvasView.undoManager?.undo()
-        containerView?.persistCurrentDrawingNow()
+        containerView?.markDirtyAndPersistNow()
         refreshUndoState()
     }
 
     func redo() {
         containerView?.requestFocus()
         containerView?.canvasView.undoManager?.redo()
-        containerView?.persistCurrentDrawingNow()
+        containerView?.markDirtyAndPersistNow()
         refreshUndoState()
     }
 
@@ -44,7 +44,7 @@ final class PDFEditorController {
         guard let canvasView = containerView?.canvasView else { return }
         guard !canvasView.drawing.strokes.isEmpty else { return }
         canvasView.drawing = PKDrawing()
-        containerView?.persistCurrentDrawingNow()
+        containerView?.markDirtyAndPersistNow()
         refreshUndoState()
     }
 
@@ -65,31 +65,60 @@ final class PDFEditorController {
         return PageSnapshotRenderer.captureView(containerView)
     }
 
-    func refreshUndoState() {
-        guard let containerView else {
-            canUndo = false
-            canRedo = false
-            return
+    func syncPageStateAsync(pageIndex: Int, pageCount: Int) {
+        let clampedCount = max(pageCount, 1)
+        let clampedIndex = min(max(pageIndex, 0), clampedCount - 1)
+        guard currentPageIndex != clampedIndex || self.pageCount != clampedCount else { return }
+        DispatchQueue.main.async { [weak self] in
+            guard let self else { return }
+            if self.pageCount != clampedCount {
+                self.pageCount = clampedCount
+            }
+            if self.currentPageIndex != clampedIndex {
+                self.currentPageIndex = clampedIndex
+            }
         }
-        let undoManager = containerView.canvasView.undoManager
-        canUndo = undoManager?.canUndo ?? false
-        canRedo = undoManager?.canRedo ?? false
-        containerView.toolPickerManager?.updateUndoState(
-            for: containerView.paneSlot,
-            canUndo: canUndo,
-            canRedo: canRedo
-        )
+    }
+
+    func refreshUndoState() {
+        let undoManager = containerView?.canvasView.undoManager
+        let newCanUndo = undoManager?.canUndo ?? false
+        let newCanRedo = undoManager?.canRedo ?? false
+        let manager = containerView?.toolPickerManager
+        let slot = containerView?.paneSlot
+
+        if canUndo != newCanUndo || canRedo != newCanRedo {
+            DispatchQueue.main.async { [weak self] in
+                guard let self else { return }
+                if self.canUndo != newCanUndo {
+                    self.canUndo = newCanUndo
+                }
+                if self.canRedo != newCanRedo {
+                    self.canRedo = newCanRedo
+                }
+            }
+        }
+
+        if let manager, let slot {
+            manager.updateUndoState(for: slot, canUndo: newCanUndo, canRedo: newCanRedo)
+        }
     }
 }
 
 /// High-resolution vector PDF background rendered asynchronously via `CATiledLayer`.
-/// Keeps PDF text and curves razor-sharp from 1x to 5x zoom without flickering.
+/// Keeps PDF text and curves razor-sharp from 1x to 5x zoom without flickering or blocking the Main Thread.
 final class TiledPDFPageUIView: UIView {
     override class var layerClass: AnyClass {
         CATiledLayer.self
     }
 
-    private let renderLock = NSLock()
+    /// Protects only lightweight state reads/writes; never held during CoreGraphics drawing
+    /// so Main Thread `setPage` never waits for background `CATiledLayer` tiles.
+    private let stateLock = NSLock()
+    /// Serializes `PDFPage.draw` across background `CATiledLayer` threads only.
+    private let drawLock = NSLock()
+
+    private var pdfDocument: PDFDocument?
     private var pdfPage: PDFPage?
     private var visualPageSize: CGSize = .zero
     private var baseCanvasSize: CGSize = .zero
@@ -121,16 +150,22 @@ final class TiledPDFPageUIView: UIView {
         layer.borderWidth = 0.5
     }
 
-    func setPage(_ page: PDFPage?, canvasSize: CGSize) {
-        renderLock.lock()
+    func setPage(_ page: PDFPage?, document: PDFDocument?, canvasSize: CGSize) {
+        guard canvasSize.width > 0, canvasSize.height > 0 else { return }
+        let visualSize = page.map { PDFPageGeometry.visualSize(for: $0) } ?? canvasSize
+
+        stateLock.lock()
+        self.pdfDocument = document
         self.pdfPage = page
-        self.visualPageSize = page.map { PDFPageGeometry.visualSize(for: $0) } ?? canvasSize
+        self.visualPageSize = visualSize
         self.baseCanvasSize = canvasSize
-        renderLock.unlock()
+        stateLock.unlock()
 
         transform = .identity
         bounds = CGRect(origin: .zero, size: canvasSize)
-        layer.position = .zero
+        if layer.position != .zero {
+            layer.position = .zero
+        }
         layer.contents = nil
         layer.setNeedsDisplay()
     }
@@ -139,16 +174,18 @@ final class TiledPDFPageUIView: UIView {
     override func draw(_ rect: CGRect) {}
 
     override func draw(_ layer: CALayer, in ctx: CGContext) {
-        renderLock.lock()
+        stateLock.lock()
+        let document = pdfDocument
         let page = pdfPage
         let visualSize = visualPageSize
         let canvasSize = baseCanvasSize
-        renderLock.unlock()
+        stateLock.unlock()
 
         ctx.setFillColor(UIColor.white.cgColor)
         ctx.fill(ctx.boundingBoxOfClipPath)
 
-        guard let page,
+        guard document != nil,
+              let page,
               visualSize.width > 0,
               visualSize.height > 0,
               canvasSize.width > 0,
@@ -159,13 +196,13 @@ final class TiledPDFPageUIView: UIView {
         let scaleX = canvasSize.width / visualSize.width
         let scaleY = canvasSize.height / visualSize.height
 
-        renderLock.lock()
+        drawLock.lock()
         ctx.saveGState()
         ctx.translateBy(x: 0, y: canvasSize.height)
         ctx.scaleBy(x: scaleX, y: -scaleY)
         page.draw(with: .cropBox, to: ctx)
         ctx.restoreGState()
-        renderLock.unlock()
+        drawLock.unlock()
     }
 }
 
@@ -175,6 +212,7 @@ final class TiledPDFPageUIView: UIView {
 final class NiraPDFPageContainerView: UIView, PKCanvasViewDelegate {
     let canvasView = PKCanvasView()
     let pdfPageView = TiledPDFPageUIView()
+    private let loadingIndicator = UIActivityIndicatorView(style: .large)
 
     weak var toolPickerManager: WorkspaceToolPickerManager?
     weak var controller: PDFEditorController?
@@ -186,11 +224,17 @@ final class NiraPDFPageContainerView: UIView, PKCanvasViewDelegate {
 
     private var pdfDocument: PDFDocument?
     private var baseCanvasSize: CGSize = PageOrientation.portrait.pageSize
+    private var isDocumentLoaded = false
     private var isLoadingPage = false
     private var isUpdatingFromCanvas = false
+    private var hasUnsavedChanges = false
     private var hasAppliedInitialFit = false
     private var lastBoundsSize: CGSize = .zero
+    private var lastAppliedBackgroundScale: CGFloat = -1
     private var pendingSaveWorkItem: DispatchWorkItem?
+    private var loadDocumentTask: Task<Void, Never>?
+    private var loadPageTask: Task<Void, Never>?
+    private var pageLoadGeneration: Int = 0
     private var pencilDoubleTapCoordinator: PencilDoubleTapCoordinator?
 
     override init(frame: CGRect) {
@@ -243,6 +287,14 @@ final class NiraPDFPageContainerView: UIView, PKCanvasViewDelegate {
         ])
 
         canvasView.insertSubview(pdfPageView, at: 0)
+
+        loadingIndicator.translatesAutoresizingMaskIntoConstraints = false
+        loadingIndicator.hidesWhenStopped = true
+        addSubview(loadingIndicator)
+        NSLayoutConstraint.activate([
+            loadingIndicator.centerXAnchor.constraint(equalTo: centerXAnchor),
+            loadingIndicator.centerYAnchor.constraint(equalTo: centerYAnchor)
+        ])
     }
 
     override func didMoveToWindow() {
@@ -259,21 +311,25 @@ final class NiraPDFPageContainerView: UIView, PKCanvasViewDelegate {
 
     override func layoutSubviews() {
         super.layoutSubviews()
-        guard bounds.width > 0, bounds.height > 0 else { return }
+        guard bounds.width > 0, bounds.height > 0, isDocumentLoaded else { return }
 
         if !hasAppliedInitialFit {
             hasAppliedInitialFit = true
             lastBoundsSize = bounds.size
             fitPageToViewport(animated: false)
-        } else if lastBoundsSize != bounds.size {
+        } else if abs(lastBoundsSize.width - bounds.width) > 0.5 || abs(lastBoundsSize.height - bounds.height) > 0.5 {
             lastBoundsSize = bounds.size
             updateZoomLimitsForViewport()
-            syncPDFBackgroundTransform()
-            updateContentInsets()
-        } else {
-            syncPDFBackgroundTransform()
+            syncPDFBackgroundTransform(force: false)
             updateContentInsets()
         }
+    }
+
+    func cancelPendingWork() {
+        loadDocumentTask?.cancel()
+        loadDocumentTask = nil
+        loadPageTask?.cancel()
+        loadPageTask = nil
     }
 
     func requestFocus() {
@@ -291,18 +347,37 @@ final class NiraPDFPageContainerView: UIView, PKCanvasViewDelegate {
         guard loadedDocumentID != documentID else { return }
 
         persistCurrentDrawingNow()
+        cancelPendingWork()
 
         loadedDocumentID = documentID
         loadedPageIndex = nil
+        pdfDocument = nil
+        isDocumentLoaded = false
+        hasUnsavedChanges = false
         hasAppliedInitialFit = false
+        lastAppliedBackgroundScale = -1
 
-        let doc = PDFDocument(url: pdfURL)
-        pdfDocument = doc
-        let total = max(doc?.pageCount ?? 1, 1)
-        controller?.pageCount = total
+        pdfPageView.isHidden = true
+        loadingIndicator.startAnimating()
 
-        let clamped = min(max(initialPageIndex, 0), total - 1)
-        loadPage(at: clamped, resetZoom: true)
+        // Parse PDFDocument off the Main Thread so large PDFs never cause a UI hang on open
+        loadDocumentTask = Task { [weak self] in
+            let loadedDoc: PDFDocument? = await Task.detached(priority: .userInitiated) {
+                PDFDocument(url: pdfURL)
+            }.value
+
+            guard let self, !Task.isCancelled, self.loadedDocumentID == documentID else { return }
+
+            self.loadingIndicator.stopAnimating()
+            self.pdfDocument = loadedDoc
+            self.isDocumentLoaded = true
+            self.pdfPageView.isHidden = false
+
+            let total = max(loadedDoc?.pageCount ?? 1, 1)
+            let clamped = min(max(initialPageIndex, 0), total - 1)
+            self.controller?.syncPageStateAsync(pageIndex: clamped, pageCount: total)
+            self.loadPage(at: clamped, resetZoom: true)
+        }
     }
 
     func loadPage(at pageIndex: Int, resetZoom: Bool) {
@@ -318,20 +393,28 @@ final class NiraPDFPageContainerView: UIView, PKCanvasViewDelegate {
 
         // Save outgoing page before switching
         persistCurrentDrawingNow()
+        loadPageTask?.cancel()
 
         loadedPageIndex = pageIndex
-        controller?.currentPageIndex = pageIndex
-        store?.updateLastViewedPage(documentID: documentID, pageIndex: pageIndex)
+        hasUnsavedChanges = false
+        pageLoadGeneration += 1
+        let expectedGeneration = pageLoadGeneration
+
+        controller?.syncPageStateAsync(pageIndex: pageIndex, pageCount: pdfDocument.pageCount)
+        if let store {
+            DispatchQueue.main.async {
+                store.updateLastViewedPage(documentID: documentID, pageIndex: pageIndex)
+            }
+        }
 
         let canvasSize = PDFPageGeometry.canonicalCanvasSize(for: page)
         baseCanvasSize = canvasSize
+        lastAppliedBackgroundScale = -1
 
         isLoadingPage = true
-        pdfPageView.setPage(page, canvasSize: canvasSize)
-        canvasView.sendSubviewToBack(pdfPageView)
-
-        let savedDrawing = store?.loadPDFAnnotation(documentID: documentID, pageIndex: pageIndex) ?? PKDrawing()
-        canvasView.drawing = savedDrawing
+        pdfPageView.setPage(page, document: pdfDocument, canvasSize: canvasSize)
+        ensureBackgroundAtBack()
+        canvasView.drawing = PKDrawing()
         canvasView.undoManager?.removeAllActions()
         isLoadingPage = false
 
@@ -341,17 +424,47 @@ final class NiraPDFPageContainerView: UIView, PKCanvasViewDelegate {
         )
 
         if resetZoom && bounds.width > 0 && bounds.height > 0 {
+            hasAppliedInitialFit = true
+            lastBoundsSize = bounds.size
             fitPageToViewport(animated: false)
             canvasView.setContentOffset(
                 CGPoint(x: -canvasView.contentInset.left, y: -canvasView.contentInset.top),
                 animated: false
             )
         } else {
-            syncPDFBackgroundTransform()
+            syncPDFBackgroundTransform(force: true)
             updateContentInsets()
         }
 
         controller?.refreshUndoState()
+
+        // Load saved PencilKit annotation off the Main Thread so switching pages is instantaneous
+        guard let annotationURL = store?.pdfAnnotationURL(documentID: documentID, pageIndex: pageIndex) else {
+            return
+        }
+
+        loadPageTask = Task { [weak self] in
+            let savedDrawing = await Task.detached(priority: .userInitiated) {
+                LibraryStore.readDrawing(at: annotationURL)
+            }.value
+
+            guard let self,
+                  !Task.isCancelled,
+                  self.pageLoadGeneration == expectedGeneration,
+                  self.loadedDocumentID == documentID,
+                  self.loadedPageIndex == pageIndex else {
+                return
+            }
+
+            // If user already started drawing before disk read returned, merge or skip overwriting
+            guard !self.hasUnsavedChanges else { return }
+
+            self.isLoadingPage = true
+            self.canvasView.drawing = savedDrawing
+            self.canvasView.undoManager?.removeAllActions()
+            self.isLoadingPage = false
+            self.controller?.refreshUndoState()
+        }
     }
 
     func fitPageToViewport(animated: Bool) {
@@ -371,18 +484,29 @@ final class NiraPDFPageContainerView: UIView, PKCanvasViewDelegate {
 
         // Allow zooming out to fit Split View panes while keeping minimumZoomScale <= 1.0 and maximumZoomScale = 5.0
         let minScale = min(max(fitScale, 0.35), 1.0)
-        canvasView.minimumZoomScale = minScale
-        canvasView.maximumZoomScale = 5.0
+        if abs(canvasView.minimumZoomScale - minScale) > 0.001 {
+            canvasView.minimumZoomScale = minScale
+        }
+        if abs(canvasView.maximumZoomScale - 5.0) > 0.001 {
+            canvasView.maximumZoomScale = 5.0
+        }
 
-        // Prefer fitting width cleanly when portrait/readable, capped cleanly between minScale and 1.35
+        // Prefer fitting width cleanly when portrait/readable, capped cleanly between minScale and max(fitScale, 1.0)
         let preferredScale = min(max(widthScale, minScale), max(fitScale, 1.0))
-        canvasView.setZoomScale(preferredScale, animated: animated)
-        canvasView.contentSize = CGSize(
+        if abs(canvasView.zoomScale - preferredScale) > 0.001 {
+            canvasView.setZoomScale(preferredScale, animated: animated)
+        }
+
+        let targetContentSize = CGSize(
             width: baseCanvasSize.width * canvasView.zoomScale,
             height: baseCanvasSize.height * canvasView.zoomScale
         )
+        if abs(canvasView.contentSize.width - targetContentSize.width) > 0.5
+            || abs(canvasView.contentSize.height - targetContentSize.height) > 0.5 {
+            canvasView.contentSize = targetContentSize
+        }
 
-        syncPDFBackgroundTransform()
+        syncPDFBackgroundTransform(force: true)
         updateContentInsets()
     }
 
@@ -394,18 +518,33 @@ final class NiraPDFPageContainerView: UIView, PKCanvasViewDelegate {
         let availableWidth = max(bounds.width - 24, 80)
         let availableHeight = max(bounds.height - 24, 80)
         let fitScale = min(availableWidth / baseCanvasSize.width, availableHeight / baseCanvasSize.height)
-        canvasView.minimumZoomScale = min(max(fitScale, 0.35), 1.0)
-        canvasView.maximumZoomScale = 5.0
+        let minScale = min(max(fitScale, 0.35), 1.0)
+        if abs(canvasView.minimumZoomScale - minScale) > 0.001 {
+            canvasView.minimumZoomScale = minScale
+        }
+        if abs(canvasView.maximumZoomScale - 5.0) > 0.001 {
+            canvasView.maximumZoomScale = 5.0
+        }
     }
 
-    private func syncPDFBackgroundTransform() {
+    private func ensureBackgroundAtBack() {
+        if canvasView.subviews.first !== pdfPageView {
+            canvasView.sendSubviewToBack(pdfPageView)
+        }
+    }
+
+    private func syncPDFBackgroundTransform(force: Bool) {
         let scale = canvasView.zoomScale
+        guard force || abs(lastAppliedBackgroundScale - scale) > 0.0005 else { return }
+        lastAppliedBackgroundScale = scale
+
         let targetTransform = CGAffineTransform(scaleX: scale, y: scale)
         if pdfPageView.transform != targetTransform {
             pdfPageView.transform = targetTransform
         }
-        pdfPageView.layer.position = .zero
-        canvasView.sendSubviewToBack(pdfPageView)
+        if pdfPageView.layer.position != .zero {
+            pdfPageView.layer.position = .zero
+        }
     }
 
     private func updateContentInsets() {
@@ -416,15 +555,17 @@ final class NiraPDFPageContainerView: UIView, PKCanvasViewDelegate {
         let topInset = max((bounds.height - scaledHeight) * 0.5, 16)
         let bottomInset = max(topInset, 32)
 
-        let newInsets = UIEdgeInsets(
-            top: topInset,
-            left: horizontalInset,
-            bottom: bottomInset,
-            right: horizontalInset
-        )
-
-        if canvasView.contentInset != newInsets {
-            canvasView.contentInset = newInsets
+        let current = canvasView.contentInset
+        if abs(current.top - topInset) > 0.5
+            || abs(current.left - horizontalInset) > 0.5
+            || abs(current.bottom - bottomInset) > 0.5
+            || abs(current.right - horizontalInset) > 0.5 {
+            canvasView.contentInset = UIEdgeInsets(
+                top: topInset,
+                left: horizontalInset,
+                bottom: bottomInset,
+                right: horizontalInset
+            )
         }
     }
 
@@ -439,13 +580,20 @@ final class NiraPDFPageContainerView: UIView, PKCanvasViewDelegate {
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.35, execute: workItem)
     }
 
+    func markDirtyAndPersistNow() {
+        hasUnsavedChanges = true
+        persistCurrentDrawingNow()
+    }
+
     func persistCurrentDrawingNow() {
         pendingSaveWorkItem?.cancel()
         pendingSaveWorkItem = nil
-        guard let documentID = loadedDocumentID,
+        guard hasUnsavedChanges,
+              let documentID = loadedDocumentID,
               let pageIndex = loadedPageIndex else {
             return
         }
+        hasUnsavedChanges = false
         isUpdatingFromCanvas = true
         store?.savePDFAnnotation(canvasView.drawing, documentID: documentID, pageIndex: pageIndex)
         isUpdatingFromCanvas = false
@@ -459,17 +607,18 @@ final class NiraPDFPageContainerView: UIView, PKCanvasViewDelegate {
 
     func canvasViewDrawingDidChange(_ canvasView: PKCanvasView) {
         guard !isLoadingPage, !isUpdatingFromCanvas else { return }
+        hasUnsavedChanges = true
         controller?.refreshUndoState()
         scheduleDebouncedSave()
     }
 
     func scrollViewDidZoom(_ scrollView: UIScrollView) {
-        syncPDFBackgroundTransform()
+        syncPDFBackgroundTransform(force: false)
         updateContentInsets()
     }
 
     func scrollViewDidEndZooming(_ scrollView: UIScrollView, with view: UIView?, atScale scale: CGFloat) {
-        syncPDFBackgroundTransform()
+        syncPDFBackgroundTransform(force: false)
         updateContentInsets()
     }
 }
@@ -534,6 +683,7 @@ struct PDFAnnotationCanvasView: UIViewRepresentable {
 
     static func dismantleUIView(_ uiView: NiraPDFPageContainerView, coordinator: ()) {
         uiView.persistCurrentDrawingNow()
+        uiView.cancelPendingWork()
         uiView.toolPickerManager?.unregisterCanvas(uiView.canvasView)
     }
 }

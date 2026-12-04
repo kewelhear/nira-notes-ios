@@ -9,28 +9,27 @@ final class NotebookCanvasController {
     var canUndo: Bool = false
     var canRedo: Bool = false
 
-    fileprivate weak var containerView: NiraNotebookContainerView?
+    @ObservationIgnored fileprivate weak var containerView: NiraNotebookContainerView?
 
     func undo() {
         containerView?.requestFocus()
         containerView?.canvasView.undoManager?.undo()
-        containerView?.persistCurrentDrawingNow()
+        containerView?.markDirtyAndPersistNow()
         refreshUndoState()
     }
 
     func redo() {
         containerView?.requestFocus()
         containerView?.canvasView.undoManager?.redo()
-        containerView?.persistCurrentDrawingNow()
+        containerView?.markDirtyAndPersistNow()
         refreshUndoState()
     }
 
     func clearPage() {
         guard let canvasView = containerView?.canvasView else { return }
-        let previousDrawing = canvasView.drawing
-        guard !previousDrawing.strokes.isEmpty else { return }
+        guard !canvasView.drawing.strokes.isEmpty else { return }
         canvasView.drawing = PKDrawing()
-        containerView?.persistCurrentDrawingNow()
+        containerView?.markDirtyAndPersistNow()
         refreshUndoState()
     }
 
@@ -52,19 +51,27 @@ final class NotebookCanvasController {
     }
 
     func refreshUndoState() {
-        guard let containerView else {
-            canUndo = false
-            canRedo = false
-            return
+        let undoManager = containerView?.canvasView.undoManager
+        let newCanUndo = undoManager?.canUndo ?? false
+        let newCanRedo = undoManager?.canRedo ?? false
+        let manager = containerView?.toolPickerManager
+        let slot = containerView?.paneSlot
+
+        if canUndo != newCanUndo || canRedo != newCanRedo {
+            DispatchQueue.main.async { [weak self] in
+                guard let self else { return }
+                if self.canUndo != newCanUndo {
+                    self.canUndo = newCanUndo
+                }
+                if self.canRedo != newCanRedo {
+                    self.canRedo = newCanRedo
+                }
+            }
         }
-        let undoManager = containerView.canvasView.undoManager
-        canUndo = undoManager?.canUndo ?? false
-        canRedo = undoManager?.canRedo ?? false
-        containerView.toolPickerManager?.updateUndoState(
-            for: containerView.paneSlot,
-            canUndo: canUndo,
-            canRedo: canRedo
-        )
+
+        if let manager, let slot {
+            manager.updateUndoState(for: slot, canUndo: newCanUndo, canRedo: newCanRedo)
+        }
     }
 }
 
@@ -77,7 +84,7 @@ final class NiraNotebookContainerView: UIView, PKCanvasViewDelegate {
 
     var pageSize: CGSize = PageOrientation.portrait.pageSize {
         didSet {
-            if oldValue != pageSize {
+            if abs(oldValue.width - pageSize.width) > 0.5 || abs(oldValue.height - pageSize.height) > 0.5 {
                 paperView.pageSize = pageSize
                 configureCanvasSize()
             }
@@ -106,9 +113,13 @@ final class NiraNotebookContainerView: UIView, PKCanvasViewDelegate {
     private(set) var currentPageID: UUID?
     private var isLoadingDrawing = false
     private var isUpdatingFromCanvas = false
+    private var hasUnsavedChanges = false
     private var hasAppliedInitialFit = false
     private var lastBoundsSize: CGSize = .zero
+    private var lastAppliedPaperFrame: CGRect = .zero
     private var pendingSaveWorkItem: DispatchWorkItem?
+    private var loadPageTask: Task<Void, Never>?
+    private var pageLoadGeneration: Int = 0
     private var pencilDoubleTapCoordinator: PencilDoubleTapCoordinator?
 
     override init(frame: CGRect) {
@@ -188,33 +199,63 @@ final class NiraNotebookContainerView: UIView, PKCanvasViewDelegate {
             hasAppliedInitialFit = true
             lastBoundsSize = bounds.size
             fitPageToViewport(animated: false)
-        } else if lastBoundsSize != bounds.size {
+        } else if abs(lastBoundsSize.width - bounds.width) > 0.5 || abs(lastBoundsSize.height - bounds.height) > 0.5 {
             lastBoundsSize = bounds.size
             syncPaperViewLayout()
             updateContentInsets()
-        } else {
-            syncPaperViewLayout()
-            updateContentInsets()
         }
+    }
+
+    func cancelPendingWork() {
+        loadPageTask?.cancel()
+        loadPageTask = nil
     }
 
     func requestFocus() {
         toolPickerManager?.focus(canvas: canvasView, in: paneSlot)
     }
 
-    func loadPage(pageID: UUID, drawing: PKDrawing) {
+    func loadPage(pageID: UUID, drawingURL: URL) {
         if currentPageID == pageID { return }
 
         persistCurrentDrawingNow()
+        loadPageTask?.cancel()
 
         currentPageID = pageID
+        hasUnsavedChanges = false
+        pageLoadGeneration += 1
+        let expectedGeneration = pageLoadGeneration
+
         isLoadingDrawing = true
-        canvasView.drawing = drawing
+        canvasView.drawing = PKDrawing()
         canvasView.undoManager?.removeAllActions()
         isLoadingDrawing = false
 
+        ensurePaperAtBack()
         syncPaperViewLayout()
         onUndoStateChanged?()
+
+        // Read saved PencilKit drawing off the Main Thread so opening/turning pages never stalls UI
+        loadPageTask = Task { [weak self] in
+            let loadedDrawing = await Task.detached(priority: .userInitiated) {
+                LibraryStore.readDrawing(at: drawingURL)
+            }.value
+
+            guard let self,
+                  !Task.isCancelled,
+                  self.pageLoadGeneration == expectedGeneration,
+                  self.currentPageID == pageID else {
+                return
+            }
+
+            guard !self.hasUnsavedChanges else { return }
+
+            self.isLoadingDrawing = true
+            self.canvasView.drawing = loadedDrawing
+            self.canvasView.undoManager?.removeAllActions()
+            self.isLoadingDrawing = false
+            self.onUndoStateChanged?()
+        }
     }
 
     func setPencilOnly(_ pencilOnly: Bool) {
@@ -233,17 +274,24 @@ final class NiraNotebookContainerView: UIView, PKCanvasViewDelegate {
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.35, execute: workItem)
     }
 
+    func markDirtyAndPersistNow() {
+        hasUnsavedChanges = true
+        persistCurrentDrawingNow()
+    }
+
     func persistCurrentDrawingNow() {
         pendingSaveWorkItem?.cancel()
         pendingSaveWorkItem = nil
-        guard let pageID = currentPageID else { return }
+        guard hasUnsavedChanges, let pageID = currentPageID else { return }
+        hasUnsavedChanges = false
         isUpdatingFromCanvas = true
         onDrawingChanged?(pageID, canvasView.drawing)
         isUpdatingFromCanvas = false
     }
 
     func fitPageToViewport(animated: Bool) {
-        guard bounds.width > 0, bounds.height > 0 else { return }
+        guard bounds.width > 0, bounds.height > 0,
+              pageSize.width > 0, pageSize.height > 0 else { return }
         let horizontalPadding: CGFloat = 32
         let verticalPadding: CGFloat = 32
         let availableWidth = max(bounds.width - horizontalPadding, 80)
@@ -253,18 +301,30 @@ final class NiraNotebookContainerView: UIView, PKCanvasViewDelegate {
         let heightScale = availableHeight / pageSize.height
         let targetScale = min(max(min(widthScale, heightScale), canvasView.minimumZoomScale), 1.35)
 
-        canvasView.setZoomScale(targetScale, animated: animated)
+        if abs(canvasView.zoomScale - targetScale) > 0.001 {
+            canvasView.setZoomScale(targetScale, animated: animated)
+        }
         syncPaperViewLayout()
         updateContentInsets()
     }
 
     private func configureCanvasSize() {
-        canvasView.contentSize = CGSize(
+        let targetSize = CGSize(
             width: pageSize.width * canvasView.zoomScale,
             height: pageSize.height * canvasView.zoomScale
         )
+        if abs(canvasView.contentSize.width - targetSize.width) > 0.5
+            || abs(canvasView.contentSize.height - targetSize.height) > 0.5 {
+            canvasView.contentSize = targetSize
+        }
         syncPaperViewLayout()
         updateContentInsets()
+    }
+
+    private func ensurePaperAtBack() {
+        if canvasView.subviews.first !== paperView {
+            canvasView.sendSubviewToBack(paperView)
+        }
     }
 
     private func syncPaperViewLayout() {
@@ -275,11 +335,12 @@ final class NiraNotebookContainerView: UIView, PKCanvasViewDelegate {
             width: pageSize.width * scale,
             height: pageSize.height * scale
         )
-        if paperView.frame != targetFrame {
+        if abs(lastAppliedPaperFrame.width - targetFrame.width) > 0.5
+            || abs(lastAppliedPaperFrame.height - targetFrame.height) > 0.5 {
+            lastAppliedPaperFrame = targetFrame
             paperView.frame = targetFrame
             paperView.setNeedsDisplay()
         }
-        canvasView.sendSubviewToBack(paperView)
     }
 
     private func updateContentInsets() {
@@ -290,15 +351,17 @@ final class NiraNotebookContainerView: UIView, PKCanvasViewDelegate {
         let topInset = max((bounds.height - scaledHeight) * 0.5, 20)
         let bottomInset = max(topInset, 36)
 
-        let newInsets = UIEdgeInsets(
-            top: topInset,
-            left: horizontalInset,
-            bottom: bottomInset,
-            right: horizontalInset
-        )
-
-        if canvasView.contentInset != newInsets {
-            canvasView.contentInset = newInsets
+        let current = canvasView.contentInset
+        if abs(current.top - topInset) > 0.5
+            || abs(current.left - horizontalInset) > 0.5
+            || abs(current.bottom - bottomInset) > 0.5
+            || abs(current.right - horizontalInset) > 0.5 {
+            canvasView.contentInset = UIEdgeInsets(
+                top: topInset,
+                left: horizontalInset,
+                bottom: bottomInset,
+                right: horizontalInset
+            )
         }
     }
 
@@ -310,6 +373,7 @@ final class NiraNotebookContainerView: UIView, PKCanvasViewDelegate {
 
     func canvasViewDrawingDidChange(_ canvasView: PKCanvasView) {
         guard !isLoadingDrawing, !isUpdatingFromCanvas else { return }
+        hasUnsavedChanges = true
         onUndoStateChanged?()
         scheduleDebouncedSave()
     }
@@ -328,6 +392,7 @@ final class NiraNotebookContainerView: UIView, PKCanvasViewDelegate {
 
 struct NotebookCanvasView: UIViewRepresentable {
     let pageID: UUID
+    let drawingURL: URL
     let paperColor: PaperColor
     let paperTemplate: PaperTemplate
     let orientation: PageOrientation
@@ -335,7 +400,6 @@ struct NotebookCanvasView: UIViewRepresentable {
     let paneSlot: EditorPaneSlot
     let toolPickerManager: WorkspaceToolPickerManager
     let controller: NotebookCanvasController
-    let loadDrawing: (UUID) -> PKDrawing
     let saveDrawing: (UUID, PKDrawing) -> Void
 
     func makeUIView(context: Context) -> NiraNotebookContainerView {
@@ -361,7 +425,7 @@ struct NotebookCanvasView: UIViewRepresentable {
             undo: { [weak controller] in controller?.undo() },
             redo: { [weak controller] in controller?.redo() }
         )
-        container.loadPage(pageID: pageID, drawing: loadDrawing(pageID))
+        container.loadPage(pageID: pageID, drawingURL: drawingURL)
         return container
     }
 
@@ -389,12 +453,13 @@ struct NotebookCanvasView: UIViewRepresentable {
 
         // Never overwrite canvasView.drawing unless the page actually changed
         if uiView.currentPageID != pageID {
-            uiView.loadPage(pageID: pageID, drawing: loadDrawing(pageID))
+            uiView.loadPage(pageID: pageID, drawingURL: drawingURL)
         }
     }
 
     static func dismantleUIView(_ uiView: NiraNotebookContainerView, coordinator: ()) {
         uiView.persistCurrentDrawingNow()
+        uiView.cancelPendingWork()
         uiView.toolPickerManager?.unregisterCanvas(uiView.canvasView)
     }
 }

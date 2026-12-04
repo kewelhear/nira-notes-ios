@@ -2,6 +2,18 @@ import PencilKit
 import SwiftUI
 import UIKit
 
+private enum NotebookModalSheet: Identifiable {
+    case pageNavigator
+    case sharePDF(ExportedPDFItem)
+
+    var id: String {
+        switch self {
+        case .pageNavigator: return "pageNavigator"
+        case .sharePDF(let item): return "sharePDF-\(item.id.uuidString)"
+        }
+    }
+}
+
 struct NotebookEditorView: View {
     let documentID: UUID
     @Bindable var store: LibraryStore
@@ -23,14 +35,13 @@ struct NotebookEditorView: View {
     var onClosePane: (() -> Void)? = nil
 
     @State private var currentPageIndex: Int = 0
-    @State private var showPageNavigator: Bool = false
+    @State private var activeSheet: NotebookModalSheet?
     @State private var showClearConfirmation: Bool = false
     @State private var showRenameAlert: Bool = false
     @State private var renameText: String = ""
     @State private var canvasController = NotebookCanvasController()
 
     @State private var isExportingPDF: Bool = false
-    @State private var exportedPDFItem: ExportedPDFItem?
     @State private var exportErrorMessage: String?
 
     private var document: NoteDocument? {
@@ -86,6 +97,7 @@ struct NotebookEditorView: View {
                 ZStack {
                     NotebookCanvasView(
                         pageID: currentPage.id,
+                        drawingURL: store.notebookDrawingURL(documentID: doc.id, pageID: currentPage.id),
                         paperColor: doc.paperColor,
                         paperTemplate: doc.paperTemplate,
                         orientation: doc.pageOrientation,
@@ -93,9 +105,6 @@ struct NotebookEditorView: View {
                         paneSlot: paneSlot,
                         toolPickerManager: toolPickerManager,
                         controller: canvasController,
-                        loadDrawing: { pageID in
-                            store.loadNotebookDrawing(documentID: doc.id, pageID: pageID)
-                        },
                         saveDrawing: { pageID, drawing in
                             store.saveNotebookDrawing(drawing, documentID: doc.id, pageID: pageID)
                         }
@@ -128,22 +137,24 @@ struct NotebookEditorView: View {
             }
         }
         .background(Color(uiColor: .systemGroupedBackground))
-        .sheet(isPresented: $showPageNavigator) {
-            PageNavigatorSheet(
-                document: doc,
-                currentPageIndex: $currentPageIndex,
-                store: store,
-                onAddPage: {
-                    addNewPage(after: safeIndex)
-                },
-                onDeletePage: { page in
-                    deletePage(page, in: doc)
-                }
-            )
-        }
-        .sheet(item: $exportedPDFItem) { item in
-            ActivityShareSheet(items: [item.url])
-                .ignoresSafeArea()
+        .sheet(item: $activeSheet) { sheet in
+            switch sheet {
+            case .pageNavigator:
+                PageNavigatorSheet(
+                    document: doc,
+                    currentPageIndex: $currentPageIndex,
+                    store: store,
+                    onAddPage: {
+                        addNewPage(after: safeIndex)
+                    },
+                    onDeletePage: { page in
+                        deletePage(page, in: doc)
+                    }
+                )
+            case .sharePDF(let item):
+                ActivityShareSheet(items: [item.url])
+                    .ignoresSafeArea()
+            }
         }
         .confirmationDialog(
             "Sayfayı Temizle",
@@ -453,7 +464,7 @@ struct NotebookEditorView: View {
             Button {
                 canvasController.requestFocus()
                 canvasController.saveNow()
-                showPageNavigator = true
+                activeSheet = .pageNavigator
             } label: {
                 HStack(spacing: 4) {
                     if !compact {
@@ -667,7 +678,7 @@ struct NotebookEditorView: View {
             do {
                 let url = try await PDFExporter.export(document: doc, store: store)
                 isExportingPDF = false
-                exportedPDFItem = ExportedPDFItem(url: url)
+                activeSheet = .sharePDF(ExportedPDFItem(url: url))
             } catch {
                 isExportingPDF = false
                 exportErrorMessage = error.localizedDescription
