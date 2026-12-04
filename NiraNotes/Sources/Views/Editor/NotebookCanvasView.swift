@@ -280,21 +280,17 @@ final class NiraNotebookContainerView: UIView, PKCanvasViewDelegate {
 
     private func applySharpnessScale() {
         let screenScale = window?.screen.scale ?? UIScreen.main.scale
-        let effectiveScale = min(screenScale * max(1.0, canvasView.zoomScale), screenScale * 3.0)
+        let targetScale = min(max(canvasView.zoomScale * screenScale, screenScale * 2.0), 6.0)
 
-        canvasView.contentScaleFactor = screenScale
-        canvasView.layer.contentsScale = screenScale
-        canvasView.layer.shouldRasterize = false
+        CanvasSharpnessHelper.applyHighResolutionScale(
+            to: canvasView,
+            targetScale: targetScale,
+            excluding: paperView
+        )
 
         paperView.contentScaleFactor = screenScale
         paperView.layer.contentsScale = screenScale
         paperView.layer.shouldRasterize = false
-
-        for subview in canvasView.subviews where subview !== paperView {
-            subview.contentScaleFactor = effectiveScale
-            subview.layer.contentsScale = effectiveScale
-            subview.layer.shouldRasterize = false
-        }
     }
 
     private func updateContentInsets() {
@@ -321,6 +317,11 @@ final class NiraNotebookContainerView: UIView, PKCanvasViewDelegate {
 
     func canvasViewDidBeginUsingTool(_ canvasView: PKCanvasView) {
         requestFocus()
+        applySharpnessScale()
+    }
+
+    func canvasViewDidEndUsingTool(_ canvasView: PKCanvasView) {
+        applySharpnessScale()
     }
 
     func canvasViewDrawingDidChange(_ canvasView: PKCanvasView) {

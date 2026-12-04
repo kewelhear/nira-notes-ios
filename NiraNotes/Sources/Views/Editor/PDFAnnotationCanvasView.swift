@@ -197,11 +197,15 @@ final class PDFAnnotationCoordinator: NSObject, @preconcurrency PDFPageOverlayVi
 
     func pdfView(_ view: PDFView, overlayViewFor page: PDFPage) -> UIView? {
         if let existing = pageToCanvas[page] {
+            let widthScale = normalizedWidthScale(for: page, in: view)
+            toolPickerManager.updateWidthScale(widthScale, for: existing)
             applySharpnessScale(to: existing, in: view)
             return existing
         }
 
         let pageIndex = view.document?.index(for: page) ?? 0
+        let widthScale = normalizedWidthScale(for: page, in: view)
+
         let canvas = PKCanvasView()
         canvas.backgroundColor = .clear
         canvas.isOpaque = false
@@ -210,7 +214,7 @@ final class PDFAnnotationCoordinator: NSObject, @preconcurrency PDFPageOverlayVi
         // Always force .light so black and dark inks render in true colors regardless of iPadOS Dark Mode
         canvas.overrideUserInterfaceStyle = .light
         canvas.delegate = self
-        canvas.tool = toolPickerManager.currentPKTool
+        canvas.tool = toolPickerManager.pkTool(forWidthScale: widthScale)
 
         applySharpnessScale(to: canvas, in: view)
 
@@ -234,10 +238,20 @@ final class PDFAnnotationCoordinator: NSObject, @preconcurrency PDFPageOverlayVi
 
     func pdfView(_ pdfView: PDFView, willDisplayOverlayView overlayView: UIView, for page: PDFPage) {
         guard let canvas = overlayView as? PKCanvasView else { return }
+        let widthScale = normalizedWidthScale(for: page, in: pdfView)
+
         canvas.overrideUserInterfaceStyle = .light
         canvas.drawingPolicy = pencilOnlyMode ? .pencilOnly : .anyInput
+        toolPickerManager.registerCanvas(canvas, widthScale: widthScale)
         applySharpnessScale(to: canvas, in: pdfView)
-        toolPickerManager.registerCanvas(canvas)
+
+        // Re-apply after layout pass once PencilKit installs internal PKTiledView subviews & sublayers
+        DispatchQueue.main.async { [weak self, weak canvas, weak pdfView] in
+            guard let self, let canvas, let pdfView else { return }
+            let updatedWidthScale = self.normalizedWidthScale(for: page, in: pdfView)
+            self.toolPickerManager.updateWidthScale(updatedWidthScale, for: canvas)
+            self.applySharpnessScale(to: canvas, in: pdfView)
+        }
 
         if page == pdfView.currentPage || activeCanvas == nil {
             activeCanvas = canvas
@@ -264,8 +278,17 @@ final class PDFAnnotationCoordinator: NSObject, @preconcurrency PDFPageOverlayVi
 
     func canvasViewDidBeginUsingTool(_ canvasView: PKCanvasView) {
         activeCanvas = canvasView
+        if let pdfView {
+            applySharpnessScale(to: canvasView, in: pdfView)
+        }
         toolPickerManager.focus(canvas: canvasView, in: paneSlot)
         refreshUndoState()
+    }
+
+    func canvasViewDidEndUsingTool(_ canvasView: PKCanvasView) {
+        if let pdfView {
+            applySharpnessScale(to: canvasView, in: pdfView)
+        }
     }
 
     func canvasViewDrawingDidChange(_ canvasView: PKCanvasView) {
@@ -292,6 +315,7 @@ final class PDFAnnotationCoordinator: NSObject, @preconcurrency PDFPageOverlayVi
         store.updateLastViewedPage(documentID: documentID, pageIndex: index)
         if let canvas = pageToCanvas[targetPage] {
             activeCanvas = canvas
+            applySharpnessScale(to: canvas, in: pdfView)
             refreshUndoState()
             if toolPickerManager.activePane == paneSlot {
                 toolPickerManager.focus(canvas: canvas, in: paneSlot)
@@ -357,6 +381,8 @@ final class PDFAnnotationCoordinator: NSObject, @preconcurrency PDFPageOverlayVi
 
         if let canvas = pageToCanvas[currentPage] {
             activeCanvas = canvas
+            let widthScale = normalizedWidthScale(for: currentPage, in: pdfView)
+            toolPickerManager.updateWidthScale(widthScale, for: canvas)
             applySharpnessScale(to: canvas, in: pdfView)
             refreshUndoState()
             if toolPickerManager.activePane == paneSlot {
@@ -367,27 +393,37 @@ final class PDFAnnotationCoordinator: NSObject, @preconcurrency PDFPageOverlayVi
 
     private func updateAllCanvasSharpnessScales() {
         guard let pdfView else { return }
-        for canvas in pageToCanvas.values {
+        for (page, canvas) in pageToCanvas {
+            let widthScale = normalizedWidthScale(for: page, in: pdfView)
+            toolPickerManager.updateWidthScale(widthScale, for: canvas)
             applySharpnessScale(to: canvas, in: pdfView)
         }
     }
 
     private func applySharpnessScale(to canvas: PKCanvasView, in pdfView: PDFView) {
         let screenScale = pdfView.window?.screen.scale ?? UIScreen.main.scale
-        let baseScale = max(pdfView.scaleFactorForSizeToFit, 0.25)
-        let relativeZoom = max(1.0, pdfView.scaleFactor / baseScale)
-        let targetScale = min(screenScale * relativeZoom, screenScale * 3.0)
+        let targetScale = min(max(pdfView.scaleFactor * screenScale, screenScale * 2.0), 6.0)
+        CanvasSharpnessHelper.applyHighResolutionScale(to: canvas, targetScale: targetScale)
+    }
 
-        canvas.contentScaleFactor = targetScale
-        canvas.layer.contentsScale = targetScale
-        canvas.layer.shouldRasterize = false
+    /// Normalizes pen stroke width against the PDF page's display fit scale and A4 reference width (595 pt)
+    /// so thin widths (e.g. 1.5 pt) look genuinely fine and sharp even on small-dimension zoomed PDFs.
+    private func normalizedWidthScale(for page: PDFPage, in pdfView: PDFView) -> CGFloat {
+        let cropBox = page.bounds(for: .cropBox)
+        let rotation = ((page.rotation % 360) + 360) % 360
+        let visualWidth = (rotation == 90 || rotation == 270) ? cropBox.height : cropBox.width
+        let a4ReferenceWidth: CGFloat = 595.0
 
-        for subview in canvas.subviews {
-            subview.contentScaleFactor = targetScale
-            subview.layer.contentsScale = targetScale
-            subview.layer.shouldRasterize = false
-            subview.setNeedsDisplay()
+        let fitScale = pdfView.scaleFactorForSizeToFit
+        if fitScale > 0.05 {
+            // Compensate directly for PDFView's baseline screen enlargement while respecting A4 proportions
+            let invFit = 1.0 / fitScale
+            let a4Adjusted = (visualWidth / a4ReferenceWidth) / max(fitScale * 0.85, 1.0)
+            return min(max(min(invFit, a4Adjusted), 0.22), 2.0)
         }
+
+        let fallbackRatio = visualWidth / a4ReferenceWidth
+        return min(max(fallbackRatio, 0.22), 2.0)
     }
 
     private func currentFocusedCanvas() -> PKCanvasView? {

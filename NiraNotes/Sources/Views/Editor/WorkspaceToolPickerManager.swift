@@ -159,8 +159,11 @@ struct PenColorPreset: Identifiable, Hashable {
 
 private final class WeakCanvasBox {
     weak var canvas: PKCanvasView?
-    init(_ canvas: PKCanvasView) {
+    var widthScale: CGFloat
+
+    init(_ canvas: PKCanvasView, widthScale: CGFloat = 1.0) {
         self.canvas = canvas
+        self.widthScale = widthScale
     }
 }
 
@@ -263,27 +266,33 @@ final class WorkspaceToolPickerManager {
     }
 
     var currentPKTool: PKTool {
+        pkTool(forWidthScale: 1.0)
+    }
+
+    /// Builds a `PKTool` normalized by `widthScale` so PDFs with small point dimensions or high fit scales
+    /// draw crisp, accurately proportioned strokes matching the selected toolbar width.
+    func pkTool(forWidthScale widthScale: CGFloat) -> PKTool {
+        let safeScale = min(max(widthScale, 0.20), 2.5)
+
         switch selectedTool {
         case .ballpoint, .fountain, .fineliner, .pencil:
             let inkType = selectedTool.inkType ?? .monoline
-            let rawWidth = toolWidths[selectedTool] ?? selectedTool.defaultWidth
-            let validRange = inkType.validWidthRange
-            let clamped = min(max(rawWidth, validRange.lowerBound), validRange.upperBound)
+            let rawWidth = (toolWidths[selectedTool] ?? selectedTool.defaultWidth) * safeScale
+            let clamped = min(max(rawWidth, 0.35), inkType.validWidthRange.upperBound)
             let opaqueColor = (toolColors[selectedTool] ?? .black).withAlphaComponent(1.0)
             return PKInkingTool(inkType, color: opaqueColor, width: clamped)
 
         case .highlighter:
             let inkType = PKInkingTool.InkType.marker
-            let rawWidth = toolWidths[.highlighter] ?? DrawingToolKind.highlighter.defaultWidth
-            let validRange = inkType.validWidthRange
-            let clamped = min(max(rawWidth, validRange.lowerBound), validRange.upperBound)
+            let rawWidth = (toolWidths[.highlighter] ?? DrawingToolKind.highlighter.defaultWidth) * safeScale
+            let clamped = min(max(rawWidth, 2.0), inkType.validWidthRange.upperBound)
             let baseColor = toolColors[.highlighter] ?? PenColorPreset.highlighterPalette[0].uiColor
-            // Translucent marker ink keeps underlying PDF text completely legible
             let translucentColor = baseColor.withAlphaComponent(0.38)
             return PKInkingTool(inkType, color: translucentColor, width: clamped)
 
         case .eraser:
-            return PKEraserTool(eraserMode.pkEraserType, width: eraserWidth)
+            let scaledEraserWidth = min(max(eraserWidth * safeScale, 2.0), 64.0)
+            return PKEraserTool(eraserMode.pkEraserType, width: scaledEraserWidth)
 
         case .lasso:
             return PKLassoTool()
@@ -303,10 +312,27 @@ final class WorkspaceToolPickerManager {
 
     // MARK: - Canvas Registration & Focus
 
-    func registerCanvas(_ canvas: PKCanvasView) {
+    func registerCanvas(_ canvas: PKCanvasView, widthScale: CGFloat = 1.0) {
         cleanupDeadCanvases()
-        registeredCanvases[ObjectIdentifier(canvas)] = WeakCanvasBox(canvas)
-        canvas.tool = currentPKTool
+        let key = ObjectIdentifier(canvas)
+        if let existing = registeredCanvases[key] {
+            existing.widthScale = widthScale
+        } else {
+            registeredCanvases[key] = WeakCanvasBox(canvas, widthScale: widthScale)
+        }
+        canvas.tool = pkTool(forWidthScale: widthScale)
+    }
+
+    func updateWidthScale(_ widthScale: CGFloat, for canvas: PKCanvasView) {
+        let key = ObjectIdentifier(canvas)
+        if let existing = registeredCanvases[key] {
+            if abs(existing.widthScale - widthScale) > 0.02 {
+                existing.widthScale = widthScale
+                canvas.tool = pkTool(forWidthScale: widthScale)
+            }
+        } else {
+            registerCanvas(canvas, widthScale: widthScale)
+        }
     }
 
     func unregisterCanvas(_ canvas: PKCanvasView) {
@@ -320,8 +346,9 @@ final class WorkspaceToolPickerManager {
     func focus(canvas: PKCanvasView, in pane: EditorPaneSlot) {
         activePane = pane
         focusedCanvas = canvas
-        registerCanvas(canvas)
-        canvas.tool = currentPKTool
+        let key = ObjectIdentifier(canvas)
+        let scale = registeredCanvases[key]?.widthScale ?? 1.0
+        registerCanvas(canvas, widthScale: scale)
         refreshActiveUndoState()
     }
 
@@ -365,9 +392,9 @@ final class WorkspaceToolPickerManager {
 
     private func applyCurrentToolToAllCanvases() {
         cleanupDeadCanvases()
-        let tool = currentPKTool
         for box in registeredCanvases.values {
-            box.canvas?.tool = tool
+            guard let canvas = box.canvas else { continue }
+            canvas.tool = pkTool(forWidthScale: box.widthScale)
         }
     }
 
@@ -383,6 +410,49 @@ final class WorkspaceToolPickerManager {
 
     private func cleanupDeadCanvases() {
         registeredCanvases = registeredCanvases.filter { $0.value.canvas != nil }
+    }
+}
+
+/// Recursively updates `contentScaleFactor` and `layer.contentsScale` across `PKCanvasView`,
+/// internal PencilKit subviews (`PKTiledView`, etc.), and sublayers to eliminate blurry low-res strokes when zoomed.
+@MainActor
+enum CanvasSharpnessHelper {
+    static func applyHighResolutionScale(
+        to rootView: UIView,
+        targetScale: CGFloat,
+        excluding excludedView: UIView? = nil
+    ) {
+        let clampedScale = min(max(targetScale, UIScreen.main.scale), 6.0)
+        updateViewRecursively(rootView, scale: clampedScale, excluding: excludedView)
+    }
+
+    private static func updateViewRecursively(
+        _ view: UIView,
+        scale: CGFloat,
+        excluding excludedView: UIView?
+    ) {
+        if let excludedView, view === excludedView {
+            return
+        }
+        view.contentScaleFactor = scale
+        updateLayerRecursively(view.layer, scale: scale)
+        view.setNeedsDisplay()
+
+        for subview in view.subviews {
+            updateViewRecursively(subview, scale: scale, excluding: excludedView)
+        }
+    }
+
+    private static func updateLayerRecursively(_ layer: CALayer, scale: CGFloat) {
+        layer.contentsScale = scale
+        layer.shouldRasterize = false
+        layer.setNeedsDisplay()
+
+        if let sublayers = layer.sublayers {
+            for sublayer in sublayers {
+                updateLayerRecursively(sublayer, scale: scale)
+            }
+        }
     }
 }
 
