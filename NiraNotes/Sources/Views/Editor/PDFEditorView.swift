@@ -1,13 +1,23 @@
 import SwiftUI
+import UIKit
 
 struct PDFEditorView: View {
     let documentID: UUID
     @Bindable var store: LibraryStore
+    @Bindable var aiSettings: AISettingsStore
     let paneSlot: EditorPaneSlot
     let isSplitMode: Bool
+    let isGeminiDrawerOpen: Bool
+    let isRegionTranslateActive: Bool
     @Bindable var toolPickerManager: WorkspaceToolPickerManager
     let onClose: () -> Void
     let onToggleSplitView: () -> Void
+    let onToggleGeminiDrawer: () -> Void
+    let onStartRegionTranslate: () -> Void
+    let onTranslateFullPage: () -> Void
+    let onRegisterPaneContext: (EditorPaneSlot, EditorPaneContext) -> Void
+    let onRegionCaptured: (UIImage, String) -> Void
+    let onCancelRegionTranslate: () -> Void
     var onSwitchDocument: (() -> Void)? = nil
     var onClosePane: (() -> Void)? = nil
 
@@ -43,17 +53,38 @@ struct PDFEditorView: View {
 
                         Divider()
 
-                        PDFAnnotationCanvasView(
-                            documentID: doc.id,
-                            pdfURL: pdfURL,
-                            initialPageIndex: doc.lastViewedPageIndex,
-                            pencilOnlyMode: store.pencilOnlyMode,
-                            paneSlot: paneSlot,
-                            toolPickerManager: toolPickerManager,
-                            store: store,
-                            controller: controller
-                        )
-                        .ignoresSafeArea(.container, edges: .bottom)
+                        ZStack {
+                            PDFAnnotationCanvasView(
+                                documentID: doc.id,
+                                pdfURL: pdfURL,
+                                initialPageIndex: doc.lastViewedPageIndex,
+                                pencilOnlyMode: store.pencilOnlyMode,
+                                paneSlot: paneSlot,
+                                toolPickerManager: toolPickerManager,
+                                store: store,
+                                controller: controller
+                            )
+                            .ignoresSafeArea(.container, edges: .bottom)
+
+                            if isRegionTranslateActive {
+                                RegionTranslationOverlayView(
+                                    targetLanguage: aiSettings.targetTranslationLanguage,
+                                    onRegionSelected: { rect, overlaySize in
+                                        captureAndEmitRegion(
+                                            rect: rect,
+                                            overlaySize: overlaySize,
+                                            label: "\(doc.title) • Sayfa \(controller.currentPageIndex + 1)"
+                                        )
+                                    },
+                                    onTranslateFullPage: {
+                                        onTranslateFullPage()
+                                    },
+                                    onCancel: {
+                                        onCancelRegionTranslate()
+                                    }
+                                )
+                            }
+                        }
                     }
 
                     if isExportingPDF {
@@ -106,6 +137,18 @@ struct PDFEditorView: View {
                 } message: {
                     Text(exportErrorMessage ?? "")
                 }
+                .onAppear {
+                    publishPaneContext(for: doc)
+                }
+                .onChange(of: controller.currentPageIndex) { _, _ in
+                    publishPaneContext(for: doc)
+                }
+                .onChange(of: controller.pageCount) { _, _ in
+                    publishPaneContext(for: doc)
+                }
+                .onChange(of: doc.title) { _, _ in
+                    publishPaneContext(for: doc)
+                }
             } else {
                 ContentUnavailableView(
                     "PDF Dosyası Bulunamadı",
@@ -123,7 +166,7 @@ struct PDFEditorView: View {
 
     @ViewBuilder
     private func fullTopToolbar(doc: NoteDocument) -> some View {
-        HStack(spacing: 10) {
+        HStack(spacing: 8) {
             Button {
                 controller.saveAll()
                 onClose()
@@ -157,11 +200,11 @@ struct PDFEditorView: View {
             }
             .buttonStyle(.plain)
 
-            Spacer(minLength: 6)
+            Spacer(minLength: 4)
 
             pageControlsPill()
 
-            Spacer(minLength: 6)
+            Spacer(minLength: 4)
 
             undoRedoButtons
 
@@ -172,11 +215,69 @@ struct PDFEditorView: View {
             } label: {
                 Image(systemName: "rectangle.split.2x1")
                     .font(.body.weight(.medium))
-                    .frame(width: 32, height: 32)
+                    .frame(width: 30, height: 30)
             }
             .buttonStyle(.bordered)
             .controlSize(.small)
             .help("Yan Yana Split View Aç")
+
+            // Translate Menu
+            Menu {
+                Button {
+                    controller.saveAll()
+                    onStartRegionTranslate()
+                } label: {
+                    Label("Bölge Seçerek Çevir", systemImage: "crop")
+                }
+
+                Button {
+                    controller.saveAll()
+                    onTranslateFullPage()
+                } label: {
+                    Label("Tüm Sayfayı Çevir", systemImage: "doc.text")
+                }
+
+                Divider()
+
+                Picker("Hedef Dil", selection: $aiSettings.targetTranslationLanguage) {
+                    ForEach(TranslationLanguage.allCases) { lang in
+                        Text(lang.displayName).tag(lang)
+                    }
+                }
+            } label: {
+                Image(systemName: "globe")
+                    .font(.body.weight(.medium))
+                    .frame(width: 30, height: 30)
+            }
+            .buttonStyle(.bordered)
+            .controlSize(.small)
+            .tint(isRegionTranslateActive ? Color.accentColor : nil)
+            .help("Anında Çeviri (Bölge veya Tüm Sayfa)")
+
+            // Gemini AI Drawer Toggle
+            Button {
+                controller.saveAll()
+                onToggleGeminiDrawer()
+            } label: {
+                HStack(spacing: 4) {
+                    Image(systemName: "sparkles")
+                    Text("AI")
+                        .font(.caption.weight(.bold))
+                }
+                .padding(.horizontal, 9)
+                .padding(.vertical, 6)
+                .background(
+                    Capsule()
+                        .fill(
+                            isGeminiDrawerOpen
+                                ? Color.accentColor
+                                : Color.accentColor.opacity(0.14)
+                        )
+                )
+                .foregroundStyle(isGeminiDrawerOpen ? .white : Color.accentColor)
+            }
+            .buttonStyle(.plain)
+            .help("Gemini AI Asistanını Aç/Kapat")
 
             // Export PDF
             Button {
@@ -184,7 +285,7 @@ struct PDFEditorView: View {
             } label: {
                 Image(systemName: "square.and.arrow.up")
                     .font(.body.weight(.medium))
-                    .frame(width: 32, height: 32)
+                    .frame(width: 30, height: 30)
             }
             .buttonStyle(.bordered)
             .controlSize(.small)
@@ -200,7 +301,7 @@ struct PDFEditorView: View {
                     Text(store.pencilOnlyMode ? "Sadece Kalem" : "Kalem + Parmak")
                         .font(.caption.weight(.semibold))
                 }
-                .padding(.horizontal, 10)
+                .padding(.horizontal, 9)
                 .padding(.vertical, 6)
                 .background(
                     Capsule()
@@ -232,7 +333,7 @@ struct PDFEditorView: View {
 
             moreMenu(doc: doc)
         }
-        .padding(.horizontal, 14)
+        .padding(.horizontal, 12)
         .padding(.vertical, 10)
         .background(.bar)
     }
@@ -247,7 +348,7 @@ struct PDFEditorView: View {
                 .frame(height: 3)
                 .animation(.easeInOut(duration: 0.15), value: isActivePane)
 
-            HStack(spacing: 8) {
+            HStack(spacing: 6) {
                 Button {
                     controller.requestFocus()
                     onSwitchDocument?()
@@ -277,7 +378,7 @@ struct PDFEditorView: View {
                 } label: {
                     Image(systemName: "square.and.arrow.up")
                         .font(.subheadline)
-                        .frame(width: 28, height: 28)
+                        .frame(width: 26, height: 26)
                 }
                 .buttonStyle(.plain)
                 .disabled(isExportingPDF)
@@ -319,7 +420,7 @@ struct PDFEditorView: View {
             } label: {
                 Image(systemName: "chevron.left")
                     .font(compact ? .caption : .subheadline)
-                    .frame(width: compact ? 24 : 28, height: compact ? 24 : 28)
+                    .frame(width: compact ? 24 : 26, height: compact ? 24 : 26)
             }
             .disabled(controller.currentPageIndex <= 0)
 
@@ -330,7 +431,7 @@ struct PDFEditorView: View {
             } label: {
                 Text("\(controller.currentPageIndex + 1)/\(controller.pageCount)")
                     .font((compact ? Font.caption : Font.subheadline).monospacedDigit().weight(.medium))
-                    .padding(.horizontal, compact ? 5 : 8)
+                    .padding(.horizontal, compact ? 5 : 7)
                     .padding(.vertical, 3)
             }
 
@@ -340,7 +441,7 @@ struct PDFEditorView: View {
             } label: {
                 Image(systemName: "chevron.right")
                     .font(compact ? .caption : .subheadline)
-                    .frame(width: compact ? 24 : 28, height: compact ? 24 : 28)
+                    .frame(width: compact ? 24 : 26, height: compact ? 24 : 26)
             }
             .disabled(controller.currentPageIndex >= controller.pageCount - 1)
         }
@@ -358,7 +459,7 @@ struct PDFEditorView: View {
                 controller.undo()
             } label: {
                 Image(systemName: "arrow.uturn.backward")
-                    .frame(width: 28, height: 28)
+                    .frame(width: 26, height: 26)
             }
             .disabled(!controller.canUndo)
             .help("Geri Al")
@@ -367,7 +468,7 @@ struct PDFEditorView: View {
                 controller.redo()
             } label: {
                 Image(systemName: "arrow.uturn.forward")
-                    .frame(width: 28, height: 28)
+                    .frame(width: 26, height: 26)
             }
             .disabled(!controller.canRedo)
             .help("Yinele")
@@ -457,7 +558,48 @@ struct PDFEditorView: View {
         .transition(.opacity)
     }
 
-    // MARK: - Actions
+    // MARK: - Actions & Context Registration
+
+    private func publishPaneContext(for doc: NoteDocument) {
+        let currentIndex = controller.currentPageIndex
+        let total = max(controller.pageCount, doc.pageCount)
+
+        let context = EditorPaneContext(
+            documentID: doc.id,
+            documentTitle: doc.title,
+            pageNumber: currentIndex + 1,
+            totalPages: total,
+            renderFullPage: { [store, controller] in
+                controller.saveAll()
+                guard let freshDoc = store.document(for: doc.id) else { return nil }
+                return await PageSnapshotRenderer.renderPDFPage(
+                    document: freshDoc,
+                    pageIndex: controller.currentPageIndex,
+                    store: store,
+                    scale: 2.0
+                )
+            },
+            captureViewport: { [controller] in
+                controller.saveAll()
+                return controller.captureViewportSnapshot()
+            }
+        )
+        onRegisterPaneContext(paneSlot, context)
+    }
+
+    private func captureAndEmitRegion(rect: CGRect, overlaySize: CGSize, label: String) {
+        controller.saveAll()
+        guard let viewportImage = controller.captureViewportSnapshot(),
+              let cropped = PageSnapshotRenderer.cropViewportImage(
+                  viewportImage,
+                  rectInView: rect,
+                  viewSize: overlaySize
+              ) else {
+            onCancelRegionTranslate()
+            return
+        }
+        onRegionCaptured(cropped, label)
+    }
 
     private func exportAsPDF(doc: NoteDocument) {
         guard !isExportingPDF else { return }

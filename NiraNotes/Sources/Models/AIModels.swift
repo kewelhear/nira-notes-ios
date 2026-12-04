@@ -1,0 +1,133 @@
+import Foundation
+import UIKit
+
+enum TranslationLanguage: String, Codable, CaseIterable, Identifiable, Hashable, Sendable {
+    case turkish = "Türkçe"
+    case english = "İngilizce"
+    case german = "Almanca"
+    case french = "Fransızca"
+    case spanish = "İspanyolca"
+    case italian = "İtalyanca"
+    case russian = "Rusça"
+    case arabic = "Arapça"
+
+    var id: String { rawValue }
+
+    var displayName: String { rawValue }
+
+    var promptLanguageName: String {
+        switch self {
+        case .turkish: return "Turkish (Türkçe)"
+        case .english: return "English"
+        case .german: return "German"
+        case .french: return "French"
+        case .spanish: return "Spanish"
+        case .italian: return "Italian"
+        case .russian: return "Russian"
+        case .arabic: return "Arabic"
+        }
+    }
+}
+
+enum AIChatRole: String, Hashable, Sendable {
+    case user
+    case model
+}
+
+struct AIChatMessage: Identifiable {
+    let id: UUID
+    let role: AIChatRole
+    let text: String
+    let attachedImage: UIImage?
+    let attachedPageLabel: String?
+    let timestamp: Date
+
+    init(
+        id: UUID = UUID(),
+        role: AIChatRole,
+        text: String,
+        attachedImage: UIImage? = nil,
+        attachedPageLabel: String? = nil,
+        timestamp: Date = Date()
+    ) {
+        self.id = id
+        self.role = role
+        self.text = text
+        self.attachedImage = attachedImage
+        self.attachedPageLabel = attachedPageLabel
+        self.timestamp = timestamp
+    }
+}
+
+enum AIQuickAction: String, CaseIterable, Identifiable {
+    case summarizePage
+    case ocrHandwriting
+    case explainStepByStep
+
+    var id: String { rawValue }
+
+    var title: String {
+        switch self {
+        case .summarizePage:
+            return "Sayfayı Özetle"
+        case .ocrHandwriting:
+            return "El Yazısını Metne Çevir (OCR)"
+        case .explainStepByStep:
+            return "Bu Soruyu Adım Adım Açıkla"
+        }
+    }
+
+    var shortTitle: String {
+        switch self {
+        case .summarizePage:
+            return "Özetle"
+        case .ocrHandwriting:
+            return "OCR"
+        case .explainStepByStep:
+            return "Adım Adım Açıkla"
+        }
+    }
+
+    var systemImage: String {
+        switch self {
+        case .summarizePage:
+            return "doc.text.magnifyingglass"
+        case .ocrHandwriting:
+            return "text.viewfinder"
+        case .explainStepByStep:
+            return "list.number"
+        }
+    }
+
+    var prompt: String {
+        switch self {
+        case .summarizePage:
+            return """
+            Bu sayfadaki tüm içeriği (PDF metni, diyagramlar ve üzerindeki el yazısı notlar dahil) incele ve Türkçe olarak düzenli, maddeli, net bir özet çıkar. Önemli kavramları ve formülleri vurgula.
+            """
+        case .ocrHandwriting:
+            return """
+            Bu sayfadaki tüm el yazısı notları (ve varsa ilgili başlık/formülleri) eksiksiz şekilde dijital metne (OCR) çevir. Orijinal yapıyı, maddeleri ve matematiksel ifadeleri olabildiğince doğru koru. Ek yorum yapmadan temiz Markdown metni olarak sun.
+            """
+        case .explainStepByStep:
+            return """
+            Bu sayfadaki soruyu, problemi veya konuyu incele ve Türkçe olarak adım adım, anlaşılır bir şekilde açıkla ve çöz. Her adımda neden o işlemin yapıldığını kısaca belirt.
+            """
+        }
+    }
+}
+
+/// Live snapshot & metadata provider registered by each open editor pane so AI & Translate work seamlessly in single-pane and Split View modes.
+@MainActor
+struct EditorPaneContext {
+    let documentID: UUID
+    let documentTitle: String
+    let pageNumber: Int
+    let totalPages: Int
+    let renderFullPage: () async -> UIImage?
+    let captureViewport: () -> UIImage?
+
+    var pageLabel: String {
+        "\(documentTitle) • Sayfa \(pageNumber)/\(totalPages)"
+    }
+}

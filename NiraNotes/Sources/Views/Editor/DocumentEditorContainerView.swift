@@ -1,8 +1,10 @@
 import SwiftUI
+import UIKit
 
 struct DocumentEditorContainerView: View {
     let document: NoteDocument
     @Bindable var store: LibraryStore
+    @Bindable var aiSettings: AISettingsStore
     let onClose: () -> Void
 
     @State private var primaryDocumentID: UUID
@@ -13,24 +15,129 @@ struct DocumentEditorContainerView: View {
     @State private var switchingPane: EditorPaneSlot?
     @State private var toolPickerManager = WorkspaceToolPickerManager()
 
+    // Phase 3: Gemini AI Drawer & Instant Translation state
+    @State private var isGeminiDrawerOpen: Bool = false
+    @State private var regionTranslatePane: EditorPaneSlot?
+    @State private var activeTranslationRequest: TranslationRequestItem?
+    @State private var isPreparingFullPageTranslation: Bool = false
+    @State private var showSettingsSheet: Bool = false
+    @State private var showMissingAPIKeyAlert: Bool = false
+    @State private var paneContexts: [EditorPaneSlot: EditorPaneContext] = [:]
+
     private let minSplitRatio: CGFloat = 0.30
     private let maxSplitRatio: CGFloat = 0.70
     private let dividerWidth: CGFloat = 14
 
-    init(document: NoteDocument, store: LibraryStore, onClose: @escaping () -> Void) {
+    init(
+        document: NoteDocument,
+        store: LibraryStore,
+        aiSettings: AISettingsStore,
+        onClose: @escaping () -> Void
+    ) {
         self.document = document
         self.store = store
+        self.aiSettings = aiSettings
         self.onClose = onClose
         _primaryDocumentID = State(initialValue: document.id)
     }
 
+    private var activePaneContext: EditorPaneContext? {
+        if isSplitViewActive {
+            return paneContexts[toolPickerManager.activePane] ?? paneContexts[.primary]
+        }
+        return paneContexts[.primary]
+    }
+
+    private var targetPaneSlotForTools: EditorPaneSlot {
+        if isSplitViewActive, secondaryDocumentID != nil, toolPickerManager.activePane == .secondary {
+            return .secondary
+        }
+        return .primary
+    }
+
     var body: some View {
-        Group {
-            if isSplitViewActive {
-                splitWorkspaceView
-            } else {
-                paneEditor(for: primaryDocumentID, slot: .primary, isSplitMode: false)
-                    .id("single-\(primaryDocumentID.uuidString)")
+        GeometryReader { outerGeometry in
+            ZStack(alignment: .trailing) {
+                // Main Editor Workspace (Single Pane or Split View)
+                Group {
+                    if isSplitViewActive {
+                        splitWorkspaceView
+                    } else {
+                        paneEditor(for: primaryDocumentID, slot: .primary, isSplitMode: false)
+                            .id("single-\(primaryDocumentID.uuidString)")
+                    }
+                }
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+
+                // Non-blocking Right-Side Gemini AI Drawer
+                if isGeminiDrawerOpen {
+                    let drawerWidth = min(max(outerGeometry.size.width * 0.38, 330), 430)
+                    GeminiAssistantDrawerView(
+                        aiSettings: aiSettings,
+                        activePaneContext: activePaneContext,
+                        onOpenSettings: {
+                            showSettingsSheet = true
+                        },
+                        onClose: {
+                            withAnimation(.easeInOut(duration: 0.22)) {
+                                isGeminiDrawerOpen = false
+                            }
+                        }
+                    )
+                    .frame(width: min(drawerWidth, outerGeometry.size.width - 24))
+                    .transition(.move(edge: .trailing))
+                    .zIndex(20)
+                }
+
+                // Full-page translation snapshot preparation indicator
+                if isPreparingFullPageTranslation {
+                    ZStack {
+                        Color.black.opacity(0.22)
+                            .ignoresSafeArea()
+                        VStack(spacing: 10) {
+                            ProgressView()
+                                .controlSize(.large)
+                            Text("Sayfa hazırlanıyor...")
+                                .font(.subheadline.weight(.semibold))
+                        }
+                        .padding(.horizontal, 26)
+                        .padding(.vertical, 20)
+                        .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
+                    }
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                    .zIndex(25)
+                }
+
+                // Floating Instant Translation Result Popover
+                if let translationRequest = activeTranslationRequest {
+                    ZStack {
+                        Color.black.opacity(0.28)
+                            .ignoresSafeArea()
+                            .onTapGesture {
+                                activeTranslationRequest = nil
+                            }
+
+                        TranslationPopoverView(
+                            request: translationRequest,
+                            aiSettings: aiSettings,
+                            onSelectAnotherRegion: {
+                                activeTranslationRequest = nil
+                                startRegionTranslation(in: targetPaneSlotForTools)
+                            },
+                            onOpenSettings: {
+                                activeTranslationRequest = nil
+                                showSettingsSheet = true
+                            },
+                            onDismiss: {
+                                activeTranslationRequest = nil
+                            }
+                        )
+                        .padding(24)
+                    }
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                    .transition(.opacity)
+                    .zIndex(30)
+                }
             }
         }
         .sheet(item: $switchingPane) { slot in
@@ -55,6 +162,17 @@ struct DocumentEditorContainerView: View {
                 )
             }
             .presentationDetents([.medium, .large])
+        }
+        .sheet(isPresented: $showSettingsSheet) {
+            SettingsView(aiSettings: aiSettings)
+        }
+        .alert("Gemini API Anahtarı Gerekli", isPresented: $showMissingAPIKeyAlert) {
+            Button("Ayarları Aç") {
+                showSettingsSheet = true
+            }
+            Button("Vazgeç", role: .cancel) {}
+        } message: {
+            Text("Gemini AI ve anında çeviri özelliklerini kullanmak için lütfen Ayarlar ekranından Google AI Studio Gemini API anahtarınızı girin.")
         }
         .onDisappear {
             toolPickerManager.hideAll()
@@ -133,7 +251,7 @@ struct DocumentEditorContainerView: View {
     // MARK: - Unified Top Bar (Split View Mode)
 
     private var splitGlobalToolbar: some View {
-        HStack(spacing: 12) {
+        HStack(spacing: 10) {
             Button {
                 onClose()
             } label: {
@@ -147,7 +265,7 @@ struct DocumentEditorContainerView: View {
             .buttonStyle(.bordered)
             .controlSize(.small)
 
-            Spacer(minLength: 8)
+            Spacer(minLength: 6)
 
             // Split View Controls Capsule
             HStack(spacing: 6) {
@@ -188,7 +306,62 @@ struct DocumentEditorContainerView: View {
                     .fill(Color(uiColor: .secondarySystemFill))
             )
 
-            Spacer(minLength: 8)
+            Spacer(minLength: 6)
+
+            // Translate Menu (applies to active pane)
+            Menu {
+                Button {
+                    startRegionTranslation(in: targetPaneSlotForTools)
+                } label: {
+                    Label("Aktif Panelde Bölge Seçerek Çevir", systemImage: "crop")
+                }
+
+                Button {
+                    startFullPageTranslation(in: targetPaneSlotForTools)
+                } label: {
+                    Label("Aktif Sayfanın Tamamını Çevir", systemImage: "doc.text")
+                }
+
+                Divider()
+
+                Picker("Hedef Dil", selection: $aiSettings.targetTranslationLanguage) {
+                    ForEach(TranslationLanguage.allCases) { lang in
+                        Text(lang.displayName).tag(lang)
+                    }
+                }
+            } label: {
+                Image(systemName: "globe")
+                    .font(.body.weight(.medium))
+                    .frame(width: 30, height: 30)
+            }
+            .buttonStyle(.bordered)
+            .controlSize(.small)
+            .tint(regionTranslatePane != nil ? Color.accentColor : nil)
+            .help("Anında Çeviri")
+
+            // Gemini AI Drawer Toggle
+            Button {
+                toggleGeminiDrawer()
+            } label: {
+                HStack(spacing: 4) {
+                    Image(systemName: "sparkles")
+                    Text("AI")
+                        .font(.caption.weight(.bold))
+                }
+                .padding(.horizontal, 9)
+                .padding(.vertical, 6)
+                .background(
+                    Capsule()
+                        .fill(
+                            isGeminiDrawerOpen
+                                ? Color.accentColor
+                                : Color.accentColor.opacity(0.14)
+                        )
+                )
+                .foregroundStyle(isGeminiDrawerOpen ? .white : Color.accentColor)
+            }
+            .buttonStyle(.plain)
+            .help("Gemini AI Asistanını Aç/Kapat")
 
             // Global Pencil-Only Toggle
             Button {
@@ -199,7 +372,7 @@ struct DocumentEditorContainerView: View {
                     Text(store.pencilOnlyMode ? "Sadece Kalem" : "Kalem + Parmak")
                         .font(.caption.weight(.semibold))
                 }
-                .padding(.horizontal, 10)
+                .padding(.horizontal, 9)
                 .padding(.vertical, 6)
                 .background(
                     Capsule()
@@ -229,7 +402,7 @@ struct DocumentEditorContainerView: View {
             .buttonStyle(.plain)
             .help("Kalem Araç Çubuğunu Göster/Gizle")
         }
-        .padding(.horizontal, 14)
+        .padding(.horizontal, 12)
         .padding(.vertical, 8)
         .background(.bar)
     }
@@ -285,11 +458,37 @@ struct DocumentEditorContainerView: View {
                 NotebookEditorView(
                     documentID: doc.id,
                     store: store,
+                    aiSettings: aiSettings,
                     paneSlot: slot,
                     isSplitMode: isSplitMode,
+                    isGeminiDrawerOpen: isGeminiDrawerOpen,
+                    isRegionTranslateActive: regionTranslatePane == slot,
                     toolPickerManager: toolPickerManager,
                     onClose: onClose,
                     onToggleSplitView: toggleSplitView,
+                    onToggleGeminiDrawer: toggleGeminiDrawer,
+                    onStartRegionTranslate: {
+                        startRegionTranslation(in: slot)
+                    },
+                    onTranslateFullPage: {
+                        startFullPageTranslation(in: slot)
+                    },
+                    onRegisterPaneContext: { registeredSlot, context in
+                        paneContexts[registeredSlot] = context
+                    },
+                    onRegionCaptured: { croppedImage, label in
+                        regionTranslatePane = nil
+                        withAnimation(.easeInOut(duration: 0.18)) {
+                            activeTranslationRequest = TranslationRequestItem(
+                                image: croppedImage,
+                                isFullPage: false,
+                                sourceLabel: label
+                            )
+                        }
+                    },
+                    onCancelRegionTranslate: {
+                        regionTranslatePane = nil
+                    },
                     onSwitchDocument: {
                         switchingPane = slot
                     },
@@ -300,11 +499,37 @@ struct DocumentEditorContainerView: View {
                 PDFEditorView(
                     documentID: doc.id,
                     store: store,
+                    aiSettings: aiSettings,
                     paneSlot: slot,
                     isSplitMode: isSplitMode,
+                    isGeminiDrawerOpen: isGeminiDrawerOpen,
+                    isRegionTranslateActive: regionTranslatePane == slot,
                     toolPickerManager: toolPickerManager,
                     onClose: onClose,
                     onToggleSplitView: toggleSplitView,
+                    onToggleGeminiDrawer: toggleGeminiDrawer,
+                    onStartRegionTranslate: {
+                        startRegionTranslation(in: slot)
+                    },
+                    onTranslateFullPage: {
+                        startFullPageTranslation(in: slot)
+                    },
+                    onRegisterPaneContext: { registeredSlot, context in
+                        paneContexts[registeredSlot] = context
+                    },
+                    onRegionCaptured: { croppedImage, label in
+                        regionTranslatePane = nil
+                        withAnimation(.easeInOut(duration: 0.18)) {
+                            activeTranslationRequest = TranslationRequestItem(
+                                image: croppedImage,
+                                isFullPage: false,
+                                sourceLabel: label
+                            )
+                        }
+                    },
+                    onCancelRegionTranslate: {
+                        regionTranslatePane = nil
+                    },
                     onSwitchDocument: {
                         switchingPane = slot
                     },
@@ -320,9 +545,10 @@ struct DocumentEditorContainerView: View {
         }
     }
 
-    // MARK: - Split View Actions
+    // MARK: - Split View & AI Actions
 
     private func toggleSplitView() {
+        regionTranslatePane = nil
         withAnimation(.easeInOut(duration: 0.2)) {
             isSplitViewActive.toggle()
             if !isSplitViewActive {
@@ -332,6 +558,7 @@ struct DocumentEditorContainerView: View {
     }
 
     private func closeSplitView() {
+        regionTranslatePane = nil
         withAnimation(.easeInOut(duration: 0.2)) {
             isSplitViewActive = false
             toolPickerManager.activePane = .primary
@@ -340,11 +567,50 @@ struct DocumentEditorContainerView: View {
 
     private func swapPanes() {
         guard let secondID = secondaryDocumentID else { return }
+        regionTranslatePane = nil
         let firstID = primaryDocumentID
         withAnimation(.easeInOut(duration: 0.2)) {
             primaryDocumentID = secondID
             secondaryDocumentID = firstID
             toolPickerManager.activePane = (toolPickerManager.activePane == .primary) ? .secondary : .primary
+        }
+    }
+
+    private func toggleGeminiDrawer() {
+        withAnimation(.easeInOut(duration: 0.22)) {
+            isGeminiDrawerOpen.toggle()
+        }
+    }
+
+    private func startRegionTranslation(in slot: EditorPaneSlot) {
+        guard aiSettings.hasAPIKey else {
+            showMissingAPIKeyAlert = true
+            return
+        }
+        regionTranslatePane = slot
+    }
+
+    private func startFullPageTranslation(in slot: EditorPaneSlot) {
+        guard aiSettings.hasAPIKey else {
+            showMissingAPIKeyAlert = true
+            return
+        }
+        regionTranslatePane = nil
+        guard let context = paneContexts[slot] ?? activePaneContext else { return }
+
+        isPreparingFullPageTranslation = true
+        Task {
+            let fullPageImage = await context.renderFullPage()
+            isPreparingFullPageTranslation = false
+            if let image = fullPageImage {
+                withAnimation(.easeInOut(duration: 0.18)) {
+                    activeTranslationRequest = TranslationRequestItem(
+                        image: image,
+                        isFullPage: true,
+                        sourceLabel: context.pageLabel
+                    )
+                }
+            }
         }
     }
 }

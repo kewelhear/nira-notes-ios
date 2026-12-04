@@ -1,14 +1,24 @@
 import PencilKit
 import SwiftUI
+import UIKit
 
 struct NotebookEditorView: View {
     let documentID: UUID
     @Bindable var store: LibraryStore
+    @Bindable var aiSettings: AISettingsStore
     let paneSlot: EditorPaneSlot
     let isSplitMode: Bool
+    let isGeminiDrawerOpen: Bool
+    let isRegionTranslateActive: Bool
     @Bindable var toolPickerManager: WorkspaceToolPickerManager
     let onClose: () -> Void
     let onToggleSplitView: () -> Void
+    let onToggleGeminiDrawer: () -> Void
+    let onStartRegionTranslate: () -> Void
+    let onTranslateFullPage: () -> Void
+    let onRegisterPaneContext: (EditorPaneSlot, EditorPaneContext) -> Void
+    let onRegionCaptured: (UIImage, String) -> Void
+    let onCancelRegionTranslate: () -> Void
     var onSwitchDocument: (() -> Void)? = nil
     var onClosePane: (() -> Void)? = nil
 
@@ -46,6 +56,7 @@ struct NotebookEditorView: View {
         .onAppear {
             if let doc = document {
                 currentPageIndex = min(doc.lastViewedPageIndex, max(doc.pages.count - 1, 0))
+                publishPaneContext(for: doc, pageIndex: currentPageIndex)
             }
         }
         .onDisappear {
@@ -69,23 +80,44 @@ struct NotebookEditorView: View {
 
                 Divider()
 
-                NotebookCanvasView(
-                    pageID: currentPage.id,
-                    paperColor: doc.paperColor,
-                    paperTemplate: doc.paperTemplate,
-                    orientation: doc.pageOrientation,
-                    pencilOnlyMode: store.pencilOnlyMode,
-                    paneSlot: paneSlot,
-                    toolPickerManager: toolPickerManager,
-                    controller: canvasController,
-                    loadDrawing: { pageID in
-                        store.loadNotebookDrawing(documentID: doc.id, pageID: pageID)
-                    },
-                    saveDrawing: { pageID, drawing in
-                        store.saveNotebookDrawing(drawing, documentID: doc.id, pageID: pageID)
+                ZStack {
+                    NotebookCanvasView(
+                        pageID: currentPage.id,
+                        paperColor: doc.paperColor,
+                        paperTemplate: doc.paperTemplate,
+                        orientation: doc.pageOrientation,
+                        pencilOnlyMode: store.pencilOnlyMode,
+                        paneSlot: paneSlot,
+                        toolPickerManager: toolPickerManager,
+                        controller: canvasController,
+                        loadDrawing: { pageID in
+                            store.loadNotebookDrawing(documentID: doc.id, pageID: pageID)
+                        },
+                        saveDrawing: { pageID, drawing in
+                            store.saveNotebookDrawing(drawing, documentID: doc.id, pageID: pageID)
+                        }
+                    )
+                    .ignoresSafeArea(.container, edges: .bottom)
+
+                    if isRegionTranslateActive {
+                        RegionTranslationOverlayView(
+                            targetLanguage: aiSettings.targetTranslationLanguage,
+                            onRegionSelected: { rect, overlaySize in
+                                captureAndEmitRegion(
+                                    rect: rect,
+                                    overlaySize: overlaySize,
+                                    label: "\(doc.title) • Sayfa \(safeIndex + 1)"
+                                )
+                            },
+                            onTranslateFullPage: {
+                                onTranslateFullPage()
+                            },
+                            onCancel: {
+                                onCancelRegionTranslate()
+                            }
+                        )
                     }
-                )
-                .ignoresSafeArea(.container, edges: .bottom)
+                }
             }
 
             if isExportingPDF {
@@ -141,6 +173,13 @@ struct NotebookEditorView: View {
         }
         .onChange(of: currentPageIndex) { _, newValue in
             store.updateLastViewedPage(documentID: doc.id, pageIndex: newValue)
+            publishPaneContext(for: doc, pageIndex: newValue)
+        }
+        .onChange(of: doc.pages.count) { _, _ in
+            publishPaneContext(for: doc, pageIndex: safeIndex)
+        }
+        .onChange(of: doc.title) { _, _ in
+            publishPaneContext(for: doc, pageIndex: safeIndex)
         }
     }
 
@@ -148,7 +187,7 @@ struct NotebookEditorView: View {
 
     @ViewBuilder
     private func fullTopToolbar(doc: NoteDocument, safeIndex: Int, currentPage: NotebookPage) -> some View {
-        HStack(spacing: 10) {
+        HStack(spacing: 8) {
             Button {
                 canvasController.saveNow()
                 store.updateLastViewedPage(documentID: doc.id, pageIndex: safeIndex)
@@ -181,11 +220,11 @@ struct NotebookEditorView: View {
             }
             .buttonStyle(.plain)
 
-            Spacer(minLength: 6)
+            Spacer(minLength: 4)
 
             pageSwitcherPill(doc: doc, safeIndex: safeIndex)
 
-            Spacer(minLength: 6)
+            Spacer(minLength: 4)
 
             undoRedoButtons
 
@@ -196,11 +235,69 @@ struct NotebookEditorView: View {
             } label: {
                 Image(systemName: "rectangle.split.2x1")
                     .font(.body.weight(.medium))
-                    .frame(width: 32, height: 32)
+                    .frame(width: 30, height: 30)
             }
             .buttonStyle(.bordered)
             .controlSize(.small)
             .help("Yan Yana Split View Aç")
+
+            // Translate Menu
+            Menu {
+                Button {
+                    canvasController.saveNow()
+                    onStartRegionTranslate()
+                } label: {
+                    Label("Bölge Seçerek Çevir", systemImage: "crop")
+                }
+
+                Button {
+                    canvasController.saveNow()
+                    onTranslateFullPage()
+                } label: {
+                    Label("Tüm Sayfayı Çevir", systemImage: "doc.text")
+                }
+
+                Divider()
+
+                Picker("Hedef Dil", selection: $aiSettings.targetTranslationLanguage) {
+                    ForEach(TranslationLanguage.allCases) { lang in
+                        Text(lang.displayName).tag(lang)
+                    }
+                }
+            } label: {
+                Image(systemName: "globe")
+                    .font(.body.weight(.medium))
+                    .frame(width: 30, height: 30)
+            }
+            .buttonStyle(.bordered)
+            .controlSize(.small)
+            .tint(isRegionTranslateActive ? Color.accentColor : nil)
+            .help("Anında Çeviri (Bölge veya Tüm Sayfa)")
+
+            // Gemini AI Drawer Toggle
+            Button {
+                canvasController.saveNow()
+                onToggleGeminiDrawer()
+            } label: {
+                HStack(spacing: 4) {
+                    Image(systemName: "sparkles")
+                    Text("AI")
+                        .font(.caption.weight(.bold))
+                }
+                .padding(.horizontal, 9)
+                .padding(.vertical, 6)
+                .background(
+                    Capsule()
+                        .fill(
+                            isGeminiDrawerOpen
+                                ? Color.accentColor
+                                : Color.accentColor.opacity(0.14)
+                        )
+                )
+                .foregroundStyle(isGeminiDrawerOpen ? .white : Color.accentColor)
+            }
+            .buttonStyle(.plain)
+            .help("Gemini AI Asistanını Aç/Kapat")
 
             // Export PDF
             Button {
@@ -208,7 +305,7 @@ struct NotebookEditorView: View {
             } label: {
                 Image(systemName: "square.and.arrow.up")
                     .font(.body.weight(.medium))
-                    .frame(width: 32, height: 32)
+                    .frame(width: 30, height: 30)
             }
             .buttonStyle(.bordered)
             .controlSize(.small)
@@ -224,7 +321,7 @@ struct NotebookEditorView: View {
                     Text(store.pencilOnlyMode ? "Sadece Kalem" : "Kalem + Parmak")
                         .font(.caption.weight(.semibold))
                 }
-                .padding(.horizontal, 10)
+                .padding(.horizontal, 9)
                 .padding(.vertical, 6)
                 .background(
                     Capsule()
@@ -256,7 +353,7 @@ struct NotebookEditorView: View {
 
             moreMenu(doc: doc, currentPage: currentPage)
         }
-        .padding(.horizontal, 14)
+        .padding(.horizontal, 12)
         .padding(.vertical, 10)
         .background(.bar)
     }
@@ -271,7 +368,7 @@ struct NotebookEditorView: View {
                 .frame(height: 3)
                 .animation(.easeInOut(duration: 0.15), value: isActivePane)
 
-            HStack(spacing: 8) {
+            HStack(spacing: 6) {
                 Button {
                     canvasController.requestFocus()
                     onSwitchDocument?()
@@ -301,7 +398,7 @@ struct NotebookEditorView: View {
                 } label: {
                     Image(systemName: "square.and.arrow.up")
                         .font(.subheadline)
-                        .frame(width: 28, height: 28)
+                        .frame(width: 26, height: 26)
                 }
                 .buttonStyle(.plain)
                 .disabled(isExportingPDF)
@@ -346,7 +443,7 @@ struct NotebookEditorView: View {
             } label: {
                 Image(systemName: "chevron.left")
                     .font(compact ? .caption : .subheadline)
-                    .frame(width: compact ? 24 : 28, height: compact ? 24 : 28)
+                    .frame(width: compact ? 24 : 26, height: compact ? 24 : 26)
             }
             .disabled(safeIndex == 0)
 
@@ -363,7 +460,7 @@ struct NotebookEditorView: View {
                     Text("\(safeIndex + 1)/\(doc.pages.count)")
                         .font((compact ? Font.caption : Font.subheadline).monospacedDigit().weight(.medium))
                 }
-                .padding(.horizontal, compact ? 5 : 8)
+                .padding(.horizontal, compact ? 5 : 7)
                 .padding(.vertical, 3)
             }
 
@@ -376,7 +473,7 @@ struct NotebookEditorView: View {
             } label: {
                 Image(systemName: "chevron.right")
                     .font(compact ? .caption : .subheadline)
-                    .frame(width: compact ? 24 : 28, height: compact ? 24 : 28)
+                    .frame(width: compact ? 24 : 26, height: compact ? 24 : 26)
             }
             .disabled(safeIndex >= doc.pages.count - 1)
 
@@ -390,7 +487,7 @@ struct NotebookEditorView: View {
             } label: {
                 Image(systemName: "doc.badge.plus")
                     .font(compact ? .caption : .subheadline)
-                    .frame(width: compact ? 24 : 28, height: compact ? 24 : 28)
+                    .frame(width: compact ? 24 : 26, height: compact ? 24 : 26)
             }
             .help("Yeni Sayfa Ekle")
         }
@@ -408,7 +505,7 @@ struct NotebookEditorView: View {
                 canvasController.undo()
             } label: {
                 Image(systemName: "arrow.uturn.backward")
-                    .frame(width: 28, height: 28)
+                    .frame(width: 26, height: 26)
             }
             .disabled(!canvasController.canUndo)
             .help("Geri Al")
@@ -417,7 +514,7 @@ struct NotebookEditorView: View {
                 canvasController.redo()
             } label: {
                 Image(systemName: "arrow.uturn.forward")
-                    .frame(width: 28, height: 28)
+                    .frame(width: 26, height: 26)
             }
             .disabled(!canvasController.canRedo)
             .help("Yinele")
@@ -506,7 +603,48 @@ struct NotebookEditorView: View {
         .transition(.opacity)
     }
 
-    // MARK: - Actions
+    // MARK: - Actions & Context Registration
+
+    private func publishPaneContext(for doc: NoteDocument, pageIndex: Int) {
+        let clamped = min(max(pageIndex, 0), max(doc.pages.count - 1, 0))
+        let pageID = doc.pages[clamped].id
+
+        let context = EditorPaneContext(
+            documentID: doc.id,
+            documentTitle: doc.title,
+            pageNumber: clamped + 1,
+            totalPages: doc.pages.count,
+            renderFullPage: { [store, canvasController] in
+                canvasController.saveNow()
+                guard let freshDoc = store.document(for: doc.id) else { return nil }
+                return await PageSnapshotRenderer.renderNotebookPage(
+                    document: freshDoc,
+                    pageID: pageID,
+                    store: store,
+                    scale: 2.0
+                )
+            },
+            captureViewport: { [canvasController] in
+                canvasController.saveNow()
+                return canvasController.captureViewportSnapshot()
+            }
+        )
+        onRegisterPaneContext(paneSlot, context)
+    }
+
+    private func captureAndEmitRegion(rect: CGRect, overlaySize: CGSize, label: String) {
+        canvasController.saveNow()
+        guard let viewportImage = canvasController.captureViewportSnapshot(),
+              let cropped = PageSnapshotRenderer.cropViewportImage(
+                  viewportImage,
+                  rectInView: rect,
+                  viewSize: overlaySize
+              ) else {
+            onCancelRegionTranslate()
+            return
+        }
+        onRegionCaptured(cropped, label)
+    }
 
     private func exportAsPDF(doc: NoteDocument) {
         guard !isExportingPDF else { return }

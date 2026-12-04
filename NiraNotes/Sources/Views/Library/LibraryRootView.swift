@@ -9,6 +9,7 @@ enum SidebarDestination: Hashable {
 
 struct LibraryRootView: View {
     @Bindable var store: LibraryStore
+    @Bindable var aiSettings: AISettingsStore
     @Binding var pendingOpenURL: URL?
 
     @State private var selectedDestination: SidebarDestination? = .allDocuments
@@ -18,6 +19,7 @@ struct LibraryRootView: View {
     @State private var showNewNotebookSheet: Bool = false
     @State private var showNewFolderSheet: Bool = false
     @State private var showPDFImporter: Bool = false
+    @State private var showSettingsSheet: Bool = false
 
     @State private var activeDocument: NoteDocument?
     @State private var folderToRename: NoteFolder?
@@ -177,7 +179,13 @@ struct LibraryRootView: View {
             .listStyle(.sidebar)
             .navigationTitle("Nira Notes")
             .toolbar {
-                ToolbarItem(placement: .primaryAction) {
+                ToolbarItemGroup(placement: .primaryAction) {
+                    Button {
+                        showSettingsSheet = true
+                    } label: {
+                        Label("Ayarlar", systemImage: "gearshape")
+                    }
+
                     Button {
                         showNewFolderSheet = true
                     } label: {
@@ -202,6 +210,9 @@ struct LibraryRootView: View {
                     showPDFImporter = true
                 }
             )
+        }
+        .sheet(isPresented: $showSettingsSheet) {
+            SettingsView(aiSettings: aiSettings)
         }
         .sheet(isPresented: $showNewNotebookSheet) {
             NewNotebookSheet(
@@ -235,6 +246,7 @@ struct LibraryRootView: View {
             DocumentEditorContainerView(
                 document: doc,
                 store: store,
+                aiSettings: aiSettings,
                 onClose: {
                     activeDocument = nil
                 }

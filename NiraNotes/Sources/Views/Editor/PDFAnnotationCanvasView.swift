@@ -55,6 +55,11 @@ final class PDFEditorController {
     func saveAll() {
         coordinator?.saveAllActiveDrawings()
     }
+
+    func captureViewportSnapshot() -> UIImage? {
+        guard let pdfView = coordinator?.pdfView else { return nil }
+        return PageSnapshotRenderer.captureView(pdfView)
+    }
 }
 
 @MainActor

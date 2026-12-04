@@ -46,6 +46,11 @@ final class NotebookCanvasController {
         containerView?.persistCurrentDrawing()
     }
 
+    func captureViewportSnapshot() -> UIImage? {
+        guard let containerView else { return nil }
+        return PageSnapshotRenderer.captureView(containerView)
+    }
+
     func refreshUndoState() {
         guard let undoManager = containerView?.canvasView.undoManager else {
             canUndo = false
