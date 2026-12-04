@@ -96,9 +96,13 @@ enum PageSnapshotRenderer {
                 if let data = try? Data(contentsOf: drawingURL),
                    let drawing = try? PKDrawing(data: data),
                    !drawing.strokes.isEmpty {
+                    let canonicalRect = CGRect(
+                        origin: .zero,
+                        size: PDFPageGeometry.canonicalCanvasSize(for: page)
+                    )
                     var inkImage: UIImage?
                     lightTraits.performAsCurrent {
-                        inkImage = drawing.image(from: pageRect, scale: scale)
+                        inkImage = drawing.image(from: canonicalRect, scale: scale)
                     }
                     inkImage?.draw(in: pageRect)
                 }

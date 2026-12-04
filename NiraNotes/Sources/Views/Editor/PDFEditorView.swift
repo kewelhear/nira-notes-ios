@@ -499,12 +499,10 @@ struct PDFEditorView: View {
             }
 
             Button {
-                controller.toggleDisplayMode()
+                pageJumpText = "\(controller.currentPageIndex + 1)"
+                showGoToPageAlert = true
             } label: {
-                Label(
-                    controller.isContinuousScroll ? "Tek Sayfa Görünümü" : "Sürekli Kaydırma",
-                    systemImage: controller.isContinuousScroll ? "doc" : "doc.on.doc"
-                )
+                Label("Sayfaya Git", systemImage: "arrow.right.doc.on.clipboard")
             }
 
             Button {

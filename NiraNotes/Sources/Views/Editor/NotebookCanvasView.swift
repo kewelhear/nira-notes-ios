@@ -14,14 +14,14 @@ final class NotebookCanvasController {
     func undo() {
         containerView?.requestFocus()
         containerView?.canvasView.undoManager?.undo()
-        containerView?.persistCurrentDrawing()
+        containerView?.persistCurrentDrawingNow()
         refreshUndoState()
     }
 
     func redo() {
         containerView?.requestFocus()
         containerView?.canvasView.undoManager?.redo()
-        containerView?.persistCurrentDrawing()
+        containerView?.persistCurrentDrawingNow()
         refreshUndoState()
     }
 
@@ -30,7 +30,7 @@ final class NotebookCanvasController {
         let previousDrawing = canvasView.drawing
         guard !previousDrawing.strokes.isEmpty else { return }
         canvasView.drawing = PKDrawing()
-        containerView?.persistCurrentDrawing()
+        containerView?.persistCurrentDrawingNow()
         refreshUndoState()
     }
 
@@ -43,7 +43,7 @@ final class NotebookCanvasController {
     }
 
     func saveNow() {
-        containerView?.persistCurrentDrawing()
+        containerView?.persistCurrentDrawingNow()
     }
 
     func captureViewportSnapshot() -> UIImage? {
@@ -105,8 +105,10 @@ final class NiraNotebookContainerView: UIView, PKCanvasViewDelegate {
 
     private(set) var currentPageID: UUID?
     private var isLoadingDrawing = false
+    private var isUpdatingFromCanvas = false
     private var hasAppliedInitialFit = false
     private var lastBoundsSize: CGSize = .zero
+    private var pendingSaveWorkItem: DispatchWorkItem?
     private var pencilDoubleTapCoordinator: PencilDoubleTapCoordinator?
 
     override init(frame: CGRect) {
@@ -122,20 +124,15 @@ final class NiraNotebookContainerView: UIView, PKCanvasViewDelegate {
     private func setupViews() {
         backgroundColor = UIColor.systemGroupedBackground
 
-        let screenScale = UIScreen.main.scale
-
         canvasView.translatesAutoresizingMaskIntoConstraints = false
         canvasView.backgroundColor = .clear
         canvasView.isOpaque = false
-        // Always force .light so black and dark inks render in their true colors even when iPadOS is in Dark Mode
+        // Always force .light so black and dark inks render in true colors regardless of iPadOS Dark Mode
         canvasView.overrideUserInterfaceStyle = .light
-        canvasView.contentScaleFactor = screenScale
-        canvasView.layer.contentsScale = screenScale
-        canvasView.layer.shouldRasterize = false
         canvasView.alwaysBounceVertical = true
         canvasView.alwaysBounceHorizontal = true
         canvasView.minimumZoomScale = 0.5
-        canvasView.maximumZoomScale = 4.0
+        canvasView.maximumZoomScale = 5.0
         canvasView.bouncesZoom = true
         canvasView.showsVerticalScrollIndicator = true
         canvasView.showsHorizontalScrollIndicator = true
@@ -166,9 +163,6 @@ final class NiraNotebookContainerView: UIView, PKCanvasViewDelegate {
         paperView.pageSize = pageSize
         paperView.paperColor = paperColor
         paperView.paperTemplate = paperTemplate
-        paperView.contentScaleFactor = screenScale
-        paperView.layer.contentsScale = screenScale
-        paperView.layer.shouldRasterize = false
         canvasView.insertSubview(paperView, at: 0)
 
         configureCanvasSize()
@@ -177,7 +171,6 @@ final class NiraNotebookContainerView: UIView, PKCanvasViewDelegate {
     override func didMoveToWindow() {
         super.didMoveToWindow()
         guard window != nil else { return }
-        applySharpnessScale()
         DispatchQueue.main.async { [weak self] in
             guard let self, let manager = self.toolPickerManager else { return }
             manager.registerCanvas(self.canvasView)
@@ -212,7 +205,7 @@ final class NiraNotebookContainerView: UIView, PKCanvasViewDelegate {
     func loadPage(pageID: UUID, drawing: PKDrawing) {
         if currentPageID == pageID { return }
 
-        persistCurrentDrawing()
+        persistCurrentDrawingNow()
 
         currentPageID = pageID
         isLoadingDrawing = true
@@ -221,7 +214,6 @@ final class NiraNotebookContainerView: UIView, PKCanvasViewDelegate {
         isLoadingDrawing = false
 
         syncPaperViewLayout()
-        applySharpnessScale()
         onUndoStateChanged?()
     }
 
@@ -232,9 +224,22 @@ final class NiraNotebookContainerView: UIView, PKCanvasViewDelegate {
         }
     }
 
-    func persistCurrentDrawing() {
+    func scheduleDebouncedSave() {
+        pendingSaveWorkItem?.cancel()
+        let workItem = DispatchWorkItem { [weak self] in
+            self?.persistCurrentDrawingNow()
+        }
+        pendingSaveWorkItem = workItem
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.35, execute: workItem)
+    }
+
+    func persistCurrentDrawingNow() {
+        pendingSaveWorkItem?.cancel()
+        pendingSaveWorkItem = nil
         guard let pageID = currentPageID else { return }
+        isUpdatingFromCanvas = true
         onDrawingChanged?(pageID, canvasView.drawing)
+        isUpdatingFromCanvas = false
     }
 
     func fitPageToViewport(animated: Bool) {
@@ -250,7 +255,6 @@ final class NiraNotebookContainerView: UIView, PKCanvasViewDelegate {
 
         canvasView.setZoomScale(targetScale, animated: animated)
         syncPaperViewLayout()
-        applySharpnessScale()
         updateContentInsets()
     }
 
@@ -278,21 +282,6 @@ final class NiraNotebookContainerView: UIView, PKCanvasViewDelegate {
         canvasView.sendSubviewToBack(paperView)
     }
 
-    private func applySharpnessScale() {
-        let screenScale = window?.screen.scale ?? UIScreen.main.scale
-        let targetScale = min(max(canvasView.zoomScale * screenScale, screenScale * 2.0), 6.0)
-
-        CanvasSharpnessHelper.applyHighResolutionScale(
-            to: canvasView,
-            targetScale: targetScale,
-            excluding: paperView
-        )
-
-        paperView.contentScaleFactor = screenScale
-        paperView.layer.contentsScale = screenScale
-        paperView.layer.shouldRasterize = false
-    }
-
     private func updateContentInsets() {
         let scaledWidth = pageSize.width * canvasView.zoomScale
         let scaledHeight = pageSize.height * canvasView.zoomScale
@@ -317,17 +306,12 @@ final class NiraNotebookContainerView: UIView, PKCanvasViewDelegate {
 
     func canvasViewDidBeginUsingTool(_ canvasView: PKCanvasView) {
         requestFocus()
-        applySharpnessScale()
-    }
-
-    func canvasViewDidEndUsingTool(_ canvasView: PKCanvasView) {
-        applySharpnessScale()
     }
 
     func canvasViewDrawingDidChange(_ canvasView: PKCanvasView) {
-        guard !isLoadingDrawing else { return }
-        persistCurrentDrawing()
+        guard !isLoadingDrawing, !isUpdatingFromCanvas else { return }
         onUndoStateChanged?()
+        scheduleDebouncedSave()
     }
 
     func scrollViewDidZoom(_ scrollView: UIScrollView) {
@@ -337,7 +321,6 @@ final class NiraNotebookContainerView: UIView, PKCanvasViewDelegate {
 
     func scrollViewDidEndZooming(_ scrollView: UIScrollView, with view: UIView?, atScale scale: CGFloat) {
         syncPaperViewLayout()
-        applySharpnessScale()
         paperView.setNeedsDisplay()
         updateContentInsets()
     }
@@ -404,13 +387,14 @@ struct NotebookCanvasView: UIViewRepresentable {
             redo: { [weak controller] in controller?.redo() }
         )
 
+        // Never overwrite canvasView.drawing unless the page actually changed
         if uiView.currentPageID != pageID {
             uiView.loadPage(pageID: pageID, drawing: loadDrawing(pageID))
         }
     }
 
     static func dismantleUIView(_ uiView: NiraNotebookContainerView, coordinator: ()) {
-        uiView.persistCurrentDrawing()
+        uiView.persistCurrentDrawingNow()
         uiView.toolPickerManager?.unregisterCanvas(uiView.canvasView)
     }
 }

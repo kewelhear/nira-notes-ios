@@ -166,15 +166,19 @@ enum PDFExporter {
                     page.draw(with: .cropBox, to: cgContext)
                     cgContext.restoreGState()
 
-                    // 2. Overlay PencilKit annotation strokes in exact 1:1 visual page coordinates
+                    // 2. Overlay PencilKit annotation strokes mapped 1:1 from canonical canvas size onto the PDF page
                     let drawingURL = annotationsDirectoryURL
                         .appendingPathComponent("page_\(pageIndex).drawing")
                     if let data = try? Data(contentsOf: drawingURL),
                        let drawing = try? PKDrawing(data: data),
                        !drawing.strokes.isEmpty {
+                        let canonicalRect = CGRect(
+                            origin: .zero,
+                            size: PDFPageGeometry.canonicalCanvasSize(for: page)
+                        )
                         var inkImage: UIImage?
                         lightTraits.performAsCurrent {
-                            inkImage = drawing.image(from: pageRect, scale: 3.0)
+                            inkImage = drawing.image(from: canonicalRect, scale: 3.0)
                         }
                         inkImage?.draw(in: pageRect)
                     }

@@ -413,49 +413,6 @@ final class WorkspaceToolPickerManager {
     }
 }
 
-/// Recursively updates `contentScaleFactor` and `layer.contentsScale` across `PKCanvasView`,
-/// internal PencilKit subviews (`PKTiledView`, etc.), and sublayers to eliminate blurry low-res strokes when zoomed.
-@MainActor
-enum CanvasSharpnessHelper {
-    static func applyHighResolutionScale(
-        to rootView: UIView,
-        targetScale: CGFloat,
-        excluding excludedView: UIView? = nil
-    ) {
-        let clampedScale = min(max(targetScale, UIScreen.main.scale), 6.0)
-        updateViewRecursively(rootView, scale: clampedScale, excluding: excludedView)
-    }
-
-    private static func updateViewRecursively(
-        _ view: UIView,
-        scale: CGFloat,
-        excluding excludedView: UIView?
-    ) {
-        if let excludedView, view === excludedView {
-            return
-        }
-        view.contentScaleFactor = scale
-        updateLayerRecursively(view.layer, scale: scale)
-        view.setNeedsDisplay()
-
-        for subview in view.subviews {
-            updateViewRecursively(subview, scale: scale, excluding: excludedView)
-        }
-    }
-
-    private static func updateLayerRecursively(_ layer: CALayer, scale: CGFloat) {
-        layer.contentsScale = scale
-        layer.shouldRasterize = false
-        layer.setNeedsDisplay()
-
-        if let sublayers = layer.sublayers {
-            for sublayer in sublayers {
-                updateLayerRecursively(sublayer, scale: scale)
-            }
-        }
-    }
-}
-
 /// Passive touch observer that detects when a user interacts with a pane (finger or Apple Pencil)
 /// without interfering with PencilKit drawing, scrolling, or pinch-to-zoom gestures.
 final class PassiveFocusGestureRecognizer: UIGestureRecognizer, UIGestureRecognizerDelegate {

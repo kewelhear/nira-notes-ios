@@ -11,12 +11,11 @@ final class PDFEditorController {
     var pageCount: Int = 1
     var canUndo: Bool = false
     var canRedo: Bool = false
-    var isContinuousScroll: Bool = true
 
-    fileprivate weak var coordinator: PDFAnnotationCoordinator?
+    fileprivate weak var containerView: NiraPDFPageContainerView?
 
     func goToPage(_ index: Int) {
-        coordinator?.goToPage(index)
+        containerView?.loadPage(at: index, resetZoom: true)
     }
 
     func nextPage() {
@@ -28,437 +27,450 @@ final class PDFEditorController {
     }
 
     func undo() {
-        coordinator?.undoActiveCanvas()
+        containerView?.requestFocus()
+        containerView?.canvasView.undoManager?.undo()
+        containerView?.persistCurrentDrawingNow()
+        refreshUndoState()
     }
 
     func redo() {
-        coordinator?.redoActiveCanvas()
+        containerView?.requestFocus()
+        containerView?.canvasView.undoManager?.redo()
+        containerView?.persistCurrentDrawingNow()
+        refreshUndoState()
     }
 
     func clearCurrentPage() {
-        coordinator?.clearActiveCanvas()
+        guard let canvasView = containerView?.canvasView else { return }
+        guard !canvasView.drawing.strokes.isEmpty else { return }
+        canvasView.drawing = PKDrawing()
+        containerView?.persistCurrentDrawingNow()
+        refreshUndoState()
     }
 
     func resetZoom() {
-        coordinator?.resetZoom()
+        containerView?.fitPageToViewport(animated: true)
     }
 
     func requestFocus() {
-        coordinator?.requestFocus()
-    }
-
-    func toggleDisplayMode() {
-        isContinuousScroll.toggle()
-        coordinator?.applyDisplayMode(continuous: isContinuousScroll)
+        containerView?.requestFocus()
     }
 
     func saveAll() {
-        coordinator?.saveAllActiveDrawings()
+        containerView?.persistCurrentDrawingNow()
     }
 
     func captureViewportSnapshot() -> UIImage? {
-        guard let pdfView = coordinator?.pdfView else { return nil }
-        return PageSnapshotRenderer.captureView(pdfView)
+        guard let containerView else { return nil }
+        return PageSnapshotRenderer.captureView(containerView)
+    }
+
+    func refreshUndoState() {
+        guard let containerView else {
+            canUndo = false
+            canRedo = false
+            return
+        }
+        let undoManager = containerView.canvasView.undoManager
+        canUndo = undoManager?.canUndo ?? false
+        canRedo = undoManager?.canRedo ?? false
+        containerView.toolPickerManager?.updateUndoState(
+            for: containerView.paneSlot,
+            canUndo: canUndo,
+            canRedo: canRedo
+        )
     }
 }
 
-@MainActor
-final class PDFAnnotationCoordinator: NSObject, @preconcurrency PDFPageOverlayViewProvider, PKCanvasViewDelegate {
-    let documentID: UUID
-    let store: LibraryStore
-    let controller: PDFEditorController
-    let toolPickerManager: WorkspaceToolPickerManager
-    var paneSlot: EditorPaneSlot
-
-    weak var pdfView: PDFView?
-
-    var pencilOnlyMode: Bool = false {
-        didSet {
-            if oldValue != pencilOnlyMode {
-                applyDrawingPolicyToAllCanvases()
-            }
-        }
+/// High-resolution vector PDF background rendered asynchronously via `CATiledLayer`.
+/// Keeps PDF text and curves razor-sharp from 1x to 5x zoom without flickering.
+final class TiledPDFPageUIView: UIView {
+    override class var layerClass: AnyClass {
+        CATiledLayer.self
     }
 
-    private var pageToCanvas: [PDFPage: PKCanvasView] = [:]
-    private var canvasToPageIndex: [ObjectIdentifier: Int] = [:]
-    private weak var activeCanvas: PKCanvasView?
-    private var isApplyingLoadedDrawing = false
-    private var pageChangedObserver: NSObjectProtocol?
-    private var scaleChangedObserver: NSObjectProtocol?
+    private let renderLock = NSLock()
+    private var pdfPage: PDFPage?
+    private var visualPageSize: CGSize = .zero
+    private var baseCanvasSize: CGSize = .zero
+
+    override init(frame: CGRect) {
+        super.init(frame: frame)
+        configureView()
+    }
+
+    required init?(coder: NSCoder) {
+        super.init(coder: coder)
+        configureView()
+    }
+
+    private func configureView() {
+        isUserInteractionEnabled = false
+        backgroundColor = .white
+        isOpaque = true
+
+        if let tiledLayer = layer as? CATiledLayer {
+            tiledLayer.levelsOfDetail = 4
+            tiledLayer.levelsOfDetailBias = 4
+            tiledLayer.tileSize = CGSize(width: 512, height: 512)
+        }
+
+        layer.anchorPoint = .zero
+        layer.position = .zero
+        layer.borderColor = UIColor.separator.withAlphaComponent(0.45).cgColor
+        layer.borderWidth = 0.5
+    }
+
+    func setPage(_ page: PDFPage?, canvasSize: CGSize) {
+        renderLock.lock()
+        self.pdfPage = page
+        self.visualPageSize = page.map { PDFPageGeometry.visualSize(for: $0) } ?? canvasSize
+        self.baseCanvasSize = canvasSize
+        renderLock.unlock()
+
+        transform = .identity
+        bounds = CGRect(origin: .zero, size: canvasSize)
+        layer.position = .zero
+        layer.contents = nil
+        layer.setNeedsDisplay()
+    }
+
+    // Empty override ensures CoreAnimation invokes `draw(_:in:)` on CATiledLayer
+    override func draw(_ rect: CGRect) {}
+
+    override func draw(_ layer: CALayer, in ctx: CGContext) {
+        renderLock.lock()
+        let page = pdfPage
+        let visualSize = visualPageSize
+        let canvasSize = baseCanvasSize
+        renderLock.unlock()
+
+        ctx.setFillColor(UIColor.white.cgColor)
+        ctx.fill(ctx.boundingBoxOfClipPath)
+
+        guard let page,
+              visualSize.width > 0,
+              visualSize.height > 0,
+              canvasSize.width > 0,
+              canvasSize.height > 0 else {
+            return
+        }
+
+        let scaleX = canvasSize.width / visualSize.width
+        let scaleY = canvasSize.height / visualSize.height
+
+        renderLock.lock()
+        ctx.saveGState()
+        ctx.translateBy(x: 0, y: canvasSize.height)
+        ctx.scaleBy(x: scaleX, y: -scaleY)
+        page.draw(with: .cropBox, to: ctx)
+        ctx.restoreGState()
+        renderLock.unlock()
+    }
+}
+
+/// Native `PKCanvasView`-based PDF page editor (`UIScrollView` zoom owned directly by `PKCanvasView`).
+/// PencilKit natively renders all strokes at razor-sharp Retina vector resolution at every zoom level (up to 5x)
+/// while `TiledPDFPageUIView` renders crisp vector PDF content underneath at `subviews[0]`.
+final class NiraPDFPageContainerView: UIView, PKCanvasViewDelegate {
+    let canvasView = PKCanvasView()
+    let pdfPageView = TiledPDFPageUIView()
+
+    weak var toolPickerManager: WorkspaceToolPickerManager?
+    weak var controller: PDFEditorController?
+    weak var store: LibraryStore?
+    var paneSlot: EditorPaneSlot = .primary
+
+    private(set) var loadedDocumentID: UUID?
+    private(set) var loadedPageIndex: Int?
+
+    private var pdfDocument: PDFDocument?
+    private var baseCanvasSize: CGSize = PageOrientation.portrait.pageSize
+    private var isLoadingPage = false
+    private var isUpdatingFromCanvas = false
+    private var hasAppliedInitialFit = false
+    private var lastBoundsSize: CGSize = .zero
+    private var pendingSaveWorkItem: DispatchWorkItem?
     private var pencilDoubleTapCoordinator: PencilDoubleTapCoordinator?
 
-    init(
-        documentID: UUID,
-        store: LibraryStore,
-        controller: PDFEditorController,
-        paneSlot: EditorPaneSlot,
-        toolPickerManager: WorkspaceToolPickerManager
-    ) {
-        self.documentID = documentID
-        self.store = store
-        self.controller = controller
-        self.paneSlot = paneSlot
-        self.toolPickerManager = toolPickerManager
-        super.init()
+    override init(frame: CGRect) {
+        super.init(frame: frame)
+        setupViews()
     }
 
-    func attach(to pdfView: PDFView, pdfURL: URL, initialPageIndex: Int) {
-        self.pdfView = pdfView
-        pdfView.pageOverlayViewProvider = self
-        pdfView.isInMarkupMode = true
-        pdfView.autoScales = true
-        pdfView.displayDirection = .vertical
-        pdfView.displayMode = controller.isContinuousScroll ? .singlePageContinuous : .singlePage
-        pdfView.usePageViewController(false)
-        pdfView.backgroundColor = UIColor.systemGroupedBackground
+    required init?(coder: NSCoder) {
+        super.init(coder: coder)
+        setupViews()
+    }
+
+    private func setupViews() {
+        backgroundColor = UIColor.systemGroupedBackground
+
+        canvasView.translatesAutoresizingMaskIntoConstraints = false
+        canvasView.backgroundColor = .clear
+        canvasView.isOpaque = false
+        // Always force .light so black and dark inks render in true colors regardless of iPadOS Dark Mode
+        canvasView.overrideUserInterfaceStyle = .light
+        canvasView.alwaysBounceVertical = true
+        canvasView.alwaysBounceHorizontal = true
+        canvasView.minimumZoomScale = 1.0
+        canvasView.maximumZoomScale = 5.0
+        canvasView.bouncesZoom = true
+        canvasView.showsVerticalScrollIndicator = true
+        canvasView.showsHorizontalScrollIndicator = true
+        canvasView.delegate = self
 
         let focusRecognizer = PassiveFocusGestureRecognizer { [weak self] in
             self?.requestFocus()
         }
-        pdfView.addGestureRecognizer(focusRecognizer)
+        canvasView.addGestureRecognizer(focusRecognizer)
 
-        // Apple Pencil double-tap switches between active pen and eraser
-        let pencilCoordinator = PencilDoubleTapCoordinator { [weak self] in
-            self?.toolPickerManager.handlePencilDoubleTap()
+        // Apple Pencil body double-tap toggles between active pen and eraser
+        let coordinator = PencilDoubleTapCoordinator { [weak self] in
+            self?.toolPickerManager?.handlePencilDoubleTap()
         }
-        self.pencilDoubleTapCoordinator = pencilCoordinator
+        self.pencilDoubleTapCoordinator = coordinator
         let pencilInteraction = UIPencilInteraction()
-        pencilInteraction.delegate = pencilCoordinator
-        pdfView.addInteraction(pencilInteraction)
+        pencilInteraction.delegate = coordinator
+        canvasView.addInteraction(pencilInteraction)
 
-        toolPickerManager.registerUndoRedoHandlers(
-            for: paneSlot,
-            undo: { [weak self] in self?.undoActiveCanvas() },
-            redo: { [weak self] in self?.redoActiveCanvas() }
-        )
+        addSubview(canvasView)
+        NSLayoutConstraint.activate([
+            canvasView.topAnchor.constraint(equalTo: topAnchor),
+            canvasView.leadingAnchor.constraint(equalTo: leadingAnchor),
+            canvasView.trailingAnchor.constraint(equalTo: trailingAnchor),
+            canvasView.bottomAnchor.constraint(equalTo: bottomAnchor)
+        ])
 
-        if let pdfDocument = PDFDocument(url: pdfURL) {
-            pdfView.document = pdfDocument
-            controller.pageCount = max(pdfDocument.pageCount, 1)
+        canvasView.insertSubview(pdfPageView, at: 0)
+    }
 
-            let clamped = min(max(initialPageIndex, 0), max(pdfDocument.pageCount - 1, 0))
-            if let initialPage = pdfDocument.page(at: clamped) {
-                pdfView.go(to: initialPage)
-                controller.currentPageIndex = clamped
-            }
-        }
-
-        pageChangedObserver = NotificationCenter.default.addObserver(
-            forName: .PDFViewPageChanged,
-            object: pdfView,
-            queue: .main
-        ) { [weak self] _ in
-            Task { @MainActor [weak self] in
-                self?.handlePageChanged()
-            }
-        }
-
-        scaleChangedObserver = NotificationCenter.default.addObserver(
-            forName: .PDFViewScaleChanged,
-            object: pdfView,
-            queue: .main
-        ) { [weak self] _ in
-            Task { @MainActor [weak self] in
-                self?.updateAllCanvasSharpnessScales()
+    override func didMoveToWindow() {
+        super.didMoveToWindow()
+        guard window != nil else { return }
+        DispatchQueue.main.async { [weak self] in
+            guard let self, let manager = self.toolPickerManager else { return }
+            manager.registerCanvas(self.canvasView, widthScale: 1.0)
+            if manager.activePane == self.paneSlot {
+                manager.focus(canvas: self.canvasView, in: self.paneSlot)
             }
         }
     }
 
-    func detach() {
-        saveAllActiveDrawings()
-        if let observer = pageChangedObserver {
-            NotificationCenter.default.removeObserver(observer)
-            pageChangedObserver = nil
+    override func layoutSubviews() {
+        super.layoutSubviews()
+        guard bounds.width > 0, bounds.height > 0 else { return }
+
+        if !hasAppliedInitialFit {
+            hasAppliedInitialFit = true
+            lastBoundsSize = bounds.size
+            fitPageToViewport(animated: false)
+        } else if lastBoundsSize != bounds.size {
+            lastBoundsSize = bounds.size
+            updateZoomLimitsForViewport()
+            syncPDFBackgroundTransform()
+            updateContentInsets()
+        } else {
+            syncPDFBackgroundTransform()
+            updateContentInsets()
         }
-        if let observer = scaleChangedObserver {
-            NotificationCenter.default.removeObserver(observer)
-            scaleChangedObserver = nil
-        }
-        for canvas in pageToCanvas.values {
-            toolPickerManager.unregisterCanvas(canvas)
-        }
-        pageToCanvas.removeAll()
-        canvasToPageIndex.removeAll()
-        activeCanvas = nil
     }
 
     func requestFocus() {
-        if let target = currentFocusedCanvas() {
-            activeCanvas = target
-            toolPickerManager.focus(canvas: target, in: paneSlot)
-            refreshUndoState()
+        toolPickerManager?.focus(canvas: canvasView, in: paneSlot)
+    }
+
+    func setPencilOnly(_ pencilOnly: Bool) {
+        let targetPolicy: PKCanvasViewDrawingPolicy = pencilOnly ? .pencilOnly : .anyInput
+        if canvasView.drawingPolicy != targetPolicy {
+            canvasView.drawingPolicy = targetPolicy
+        }
+    }
+
+    func loadDocument(documentID: UUID, pdfURL: URL, initialPageIndex: Int) {
+        guard loadedDocumentID != documentID else { return }
+
+        persistCurrentDrawingNow()
+
+        loadedDocumentID = documentID
+        loadedPageIndex = nil
+        hasAppliedInitialFit = false
+
+        let doc = PDFDocument(url: pdfURL)
+        pdfDocument = doc
+        let total = max(doc?.pageCount ?? 1, 1)
+        controller?.pageCount = total
+
+        let clamped = min(max(initialPageIndex, 0), total - 1)
+        loadPage(at: clamped, resetZoom: true)
+    }
+
+    func loadPage(at pageIndex: Int, resetZoom: Bool) {
+        guard let pdfDocument,
+              let documentID = loadedDocumentID,
+              pageIndex >= 0,
+              pageIndex < pdfDocument.pageCount,
+              let page = pdfDocument.page(at: pageIndex) else {
+            return
+        }
+
+        if loadedPageIndex == pageIndex { return }
+
+        // Save outgoing page before switching
+        persistCurrentDrawingNow()
+
+        loadedPageIndex = pageIndex
+        controller?.currentPageIndex = pageIndex
+        store?.updateLastViewedPage(documentID: documentID, pageIndex: pageIndex)
+
+        let canvasSize = PDFPageGeometry.canonicalCanvasSize(for: page)
+        baseCanvasSize = canvasSize
+
+        isLoadingPage = true
+        pdfPageView.setPage(page, canvasSize: canvasSize)
+        canvasView.sendSubviewToBack(pdfPageView)
+
+        let savedDrawing = store?.loadPDFAnnotation(documentID: documentID, pageIndex: pageIndex) ?? PKDrawing()
+        canvasView.drawing = savedDrawing
+        canvasView.undoManager?.removeAllActions()
+        isLoadingPage = false
+
+        canvasView.contentSize = CGSize(
+            width: baseCanvasSize.width * canvasView.zoomScale,
+            height: baseCanvasSize.height * canvasView.zoomScale
+        )
+
+        if resetZoom && bounds.width > 0 && bounds.height > 0 {
+            fitPageToViewport(animated: false)
+            canvasView.setContentOffset(
+                CGPoint(x: -canvasView.contentInset.left, y: -canvasView.contentInset.top),
+                animated: false
+            )
         } else {
-            toolPickerManager.activePane = paneSlot
+            syncPDFBackgroundTransform()
+            updateContentInsets()
+        }
+
+        controller?.refreshUndoState()
+    }
+
+    func fitPageToViewport(animated: Bool) {
+        guard bounds.width > 0, bounds.height > 0,
+              baseCanvasSize.width > 0, baseCanvasSize.height > 0 else {
+            return
+        }
+
+        let horizontalPadding: CGFloat = 24
+        let verticalPadding: CGFloat = 24
+        let availableWidth = max(bounds.width - horizontalPadding, 80)
+        let availableHeight = max(bounds.height - verticalPadding, 80)
+
+        let widthScale = availableWidth / baseCanvasSize.width
+        let heightScale = availableHeight / baseCanvasSize.height
+        let fitScale = min(widthScale, heightScale)
+
+        // Allow zooming out to fit Split View panes while keeping minimumZoomScale <= 1.0 and maximumZoomScale = 5.0
+        let minScale = min(max(fitScale, 0.35), 1.0)
+        canvasView.minimumZoomScale = minScale
+        canvasView.maximumZoomScale = 5.0
+
+        // Prefer fitting width cleanly when portrait/readable, capped cleanly between minScale and 1.35
+        let preferredScale = min(max(widthScale, minScale), max(fitScale, 1.0))
+        canvasView.setZoomScale(preferredScale, animated: animated)
+        canvasView.contentSize = CGSize(
+            width: baseCanvasSize.width * canvasView.zoomScale,
+            height: baseCanvasSize.height * canvasView.zoomScale
+        )
+
+        syncPDFBackgroundTransform()
+        updateContentInsets()
+    }
+
+    private func updateZoomLimitsForViewport() {
+        guard bounds.width > 0, bounds.height > 0,
+              baseCanvasSize.width > 0, baseCanvasSize.height > 0 else {
+            return
+        }
+        let availableWidth = max(bounds.width - 24, 80)
+        let availableHeight = max(bounds.height - 24, 80)
+        let fitScale = min(availableWidth / baseCanvasSize.width, availableHeight / baseCanvasSize.height)
+        canvasView.minimumZoomScale = min(max(fitScale, 0.35), 1.0)
+        canvasView.maximumZoomScale = 5.0
+    }
+
+    private func syncPDFBackgroundTransform() {
+        let scale = canvasView.zoomScale
+        let targetTransform = CGAffineTransform(scaleX: scale, y: scale)
+        if pdfPageView.transform != targetTransform {
+            pdfPageView.transform = targetTransform
+        }
+        pdfPageView.layer.position = .zero
+        canvasView.sendSubviewToBack(pdfPageView)
+    }
+
+    private func updateContentInsets() {
+        let scaledWidth = baseCanvasSize.width * canvasView.zoomScale
+        let scaledHeight = baseCanvasSize.height * canvasView.zoomScale
+
+        let horizontalInset = max((bounds.width - scaledWidth) * 0.5, 12)
+        let topInset = max((bounds.height - scaledHeight) * 0.5, 16)
+        let bottomInset = max(topInset, 32)
+
+        let newInsets = UIEdgeInsets(
+            top: topInset,
+            left: horizontalInset,
+            bottom: bottomInset,
+            right: horizontalInset
+        )
+
+        if canvasView.contentInset != newInsets {
+            canvasView.contentInset = newInsets
         }
     }
 
-    // MARK: - PDFPageOverlayViewProvider
+    // MARK: - Debounced Safe Persistence
 
-    func pdfView(_ view: PDFView, overlayViewFor page: PDFPage) -> UIView? {
-        if let existing = pageToCanvas[page] {
-            let widthScale = normalizedWidthScale(for: page, in: view)
-            toolPickerManager.updateWidthScale(widthScale, for: existing)
-            applySharpnessScale(to: existing, in: view)
-            return existing
+    func scheduleDebouncedSave() {
+        pendingSaveWorkItem?.cancel()
+        let workItem = DispatchWorkItem { [weak self] in
+            self?.persistCurrentDrawingNow()
         }
-
-        let pageIndex = view.document?.index(for: page) ?? 0
-        let widthScale = normalizedWidthScale(for: page, in: view)
-
-        let canvas = PKCanvasView()
-        canvas.backgroundColor = .clear
-        canvas.isOpaque = false
-        canvas.isScrollEnabled = false
-        canvas.drawingPolicy = pencilOnlyMode ? .pencilOnly : .anyInput
-        // Always force .light so black and dark inks render in true colors regardless of iPadOS Dark Mode
-        canvas.overrideUserInterfaceStyle = .light
-        canvas.delegate = self
-        canvas.tool = toolPickerManager.pkTool(forWidthScale: widthScale)
-
-        applySharpnessScale(to: canvas, in: view)
-
-        let focusRecognizer = PassiveFocusGestureRecognizer { [weak self, weak canvas] in
-            guard let self, let canvas else { return }
-            self.activeCanvas = canvas
-            self.toolPickerManager.focus(canvas: canvas, in: self.paneSlot)
-            self.refreshUndoState()
-        }
-        canvas.addGestureRecognizer(focusRecognizer)
-
-        isApplyingLoadedDrawing = true
-        canvas.drawing = store.loadPDFAnnotation(documentID: documentID, pageIndex: pageIndex)
-        canvas.undoManager?.removeAllActions()
-        isApplyingLoadedDrawing = false
-
-        pageToCanvas[page] = canvas
-        canvasToPageIndex[ObjectIdentifier(canvas)] = pageIndex
-        return canvas
+        pendingSaveWorkItem = workItem
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.35, execute: workItem)
     }
 
-    func pdfView(_ pdfView: PDFView, willDisplayOverlayView overlayView: UIView, for page: PDFPage) {
-        guard let canvas = overlayView as? PKCanvasView else { return }
-        let widthScale = normalizedWidthScale(for: page, in: pdfView)
-
-        canvas.overrideUserInterfaceStyle = .light
-        canvas.drawingPolicy = pencilOnlyMode ? .pencilOnly : .anyInput
-        toolPickerManager.registerCanvas(canvas, widthScale: widthScale)
-        applySharpnessScale(to: canvas, in: pdfView)
-
-        // Re-apply after layout pass once PencilKit installs internal PKTiledView subviews & sublayers
-        DispatchQueue.main.async { [weak self, weak canvas, weak pdfView] in
-            guard let self, let canvas, let pdfView else { return }
-            let updatedWidthScale = self.normalizedWidthScale(for: page, in: pdfView)
-            self.toolPickerManager.updateWidthScale(updatedWidthScale, for: canvas)
-            self.applySharpnessScale(to: canvas, in: pdfView)
+    func persistCurrentDrawingNow() {
+        pendingSaveWorkItem?.cancel()
+        pendingSaveWorkItem = nil
+        guard let documentID = loadedDocumentID,
+              let pageIndex = loadedPageIndex else {
+            return
         }
-
-        if page == pdfView.currentPage || activeCanvas == nil {
-            activeCanvas = canvas
-            refreshUndoState()
-            if toolPickerManager.activePane == paneSlot {
-                toolPickerManager.focus(canvas: canvas, in: paneSlot)
-            }
-        }
+        isUpdatingFromCanvas = true
+        store?.savePDFAnnotation(canvasView.drawing, documentID: documentID, pageIndex: pageIndex)
+        isUpdatingFromCanvas = false
     }
 
-    func pdfView(_ pdfView: PDFView, willEndDisplayingOverlayView overlayView: UIView, for page: PDFPage) {
-        guard let canvas = overlayView as? PKCanvasView else { return }
-        saveDrawing(for: canvas)
-        toolPickerManager.unregisterCanvas(canvas)
-        canvasToPageIndex.removeValue(forKey: ObjectIdentifier(canvas))
-        pageToCanvas.removeValue(forKey: page)
-        if activeCanvas === canvas {
-            activeCanvas = nil
-            refreshUndoState()
-        }
-    }
-
-    // MARK: - PKCanvasViewDelegate
+    // MARK: - PKCanvasViewDelegate / UIScrollViewDelegate
 
     func canvasViewDidBeginUsingTool(_ canvasView: PKCanvasView) {
-        activeCanvas = canvasView
-        if let pdfView {
-            applySharpnessScale(to: canvasView, in: pdfView)
-        }
-        toolPickerManager.focus(canvas: canvasView, in: paneSlot)
-        refreshUndoState()
-    }
-
-    func canvasViewDidEndUsingTool(_ canvasView: PKCanvasView) {
-        if let pdfView {
-            applySharpnessScale(to: canvasView, in: pdfView)
-        }
+        requestFocus()
     }
 
     func canvasViewDrawingDidChange(_ canvasView: PKCanvasView) {
-        guard !isApplyingLoadedDrawing else { return }
-        if activeCanvas !== canvasView {
-            activeCanvas = canvasView
-        }
-        saveDrawing(for: canvasView)
-        refreshUndoState()
+        guard !isLoadingPage, !isUpdatingFromCanvas else { return }
+        controller?.refreshUndoState()
+        scheduleDebouncedSave()
     }
 
-    // MARK: - Controller Actions
-
-    func goToPage(_ index: Int) {
-        guard let pdfView,
-              let document = pdfView.document,
-              index >= 0,
-              index < document.pageCount,
-              let targetPage = document.page(at: index) else {
-            return
-        }
-        pdfView.go(to: targetPage)
-        controller.currentPageIndex = index
-        store.updateLastViewedPage(documentID: documentID, pageIndex: index)
-        if let canvas = pageToCanvas[targetPage] {
-            activeCanvas = canvas
-            applySharpnessScale(to: canvas, in: pdfView)
-            refreshUndoState()
-            if toolPickerManager.activePane == paneSlot {
-                toolPickerManager.focus(canvas: canvas, in: paneSlot)
-            }
-        }
+    func scrollViewDidZoom(_ scrollView: UIScrollView) {
+        syncPDFBackgroundTransform()
+        updateContentInsets()
     }
 
-    func undoActiveCanvas() {
-        requestFocus()
-        currentFocusedCanvas()?.undoManager?.undo()
-        if let canvas = currentFocusedCanvas() {
-            saveDrawing(for: canvas)
-        }
-        refreshUndoState()
-    }
-
-    func redoActiveCanvas() {
-        requestFocus()
-        currentFocusedCanvas()?.undoManager?.redo()
-        if let canvas = currentFocusedCanvas() {
-            saveDrawing(for: canvas)
-        }
-        refreshUndoState()
-    }
-
-    func clearActiveCanvas() {
-        guard let canvas = currentFocusedCanvas() else { return }
-        canvas.drawing = PKDrawing()
-        saveDrawing(for: canvas)
-        refreshUndoState()
-    }
-
-    func resetZoom() {
-        guard let pdfView else { return }
-        pdfView.scaleFactor = pdfView.scaleFactorForSizeToFit
-        updateAllCanvasSharpnessScales()
-    }
-
-    func applyDisplayMode(continuous: Bool) {
-        pdfView?.displayMode = continuous ? .singlePageContinuous : .singlePage
-    }
-
-    func saveAllActiveDrawings() {
-        for canvas in pageToCanvas.values {
-            saveDrawing(for: canvas)
-        }
-    }
-
-    // MARK: - Private Helpers
-
-    private func handlePageChanged() {
-        guard let pdfView,
-              let currentPage = pdfView.currentPage,
-              let document = pdfView.document else {
-            return
-        }
-
-        let index = document.index(for: currentPage)
-        if index != NSNotFound {
-            controller.currentPageIndex = index
-            store.updateLastViewedPage(documentID: documentID, pageIndex: index)
-        }
-
-        if let canvas = pageToCanvas[currentPage] {
-            activeCanvas = canvas
-            let widthScale = normalizedWidthScale(for: currentPage, in: pdfView)
-            toolPickerManager.updateWidthScale(widthScale, for: canvas)
-            applySharpnessScale(to: canvas, in: pdfView)
-            refreshUndoState()
-            if toolPickerManager.activePane == paneSlot {
-                toolPickerManager.focus(canvas: canvas, in: paneSlot)
-            }
-        }
-    }
-
-    private func updateAllCanvasSharpnessScales() {
-        guard let pdfView else { return }
-        for (page, canvas) in pageToCanvas {
-            let widthScale = normalizedWidthScale(for: page, in: pdfView)
-            toolPickerManager.updateWidthScale(widthScale, for: canvas)
-            applySharpnessScale(to: canvas, in: pdfView)
-        }
-    }
-
-    private func applySharpnessScale(to canvas: PKCanvasView, in pdfView: PDFView) {
-        let screenScale = pdfView.window?.screen.scale ?? UIScreen.main.scale
-        let targetScale = min(max(pdfView.scaleFactor * screenScale, screenScale * 2.0), 6.0)
-        CanvasSharpnessHelper.applyHighResolutionScale(to: canvas, targetScale: targetScale)
-    }
-
-    /// Normalizes pen stroke width against the PDF page's display fit scale and A4 reference width (595 pt)
-    /// so thin widths (e.g. 1.5 pt) look genuinely fine and sharp even on small-dimension zoomed PDFs.
-    private func normalizedWidthScale(for page: PDFPage, in pdfView: PDFView) -> CGFloat {
-        let cropBox = page.bounds(for: .cropBox)
-        let rotation = ((page.rotation % 360) + 360) % 360
-        let visualWidth = (rotation == 90 || rotation == 270) ? cropBox.height : cropBox.width
-        let a4ReferenceWidth: CGFloat = 595.0
-
-        let fitScale = pdfView.scaleFactorForSizeToFit
-        if fitScale > 0.05 {
-            // Compensate directly for PDFView's baseline screen enlargement while respecting A4 proportions
-            let invFit = 1.0 / fitScale
-            let a4Adjusted = (visualWidth / a4ReferenceWidth) / max(fitScale * 0.85, 1.0)
-            return min(max(min(invFit, a4Adjusted), 0.22), 2.0)
-        }
-
-        let fallbackRatio = visualWidth / a4ReferenceWidth
-        return min(max(fallbackRatio, 0.22), 2.0)
-    }
-
-    private func currentFocusedCanvas() -> PKCanvasView? {
-        if let currentPage = pdfView?.currentPage, let canvas = pageToCanvas[currentPage] {
-            return canvas
-        }
-        return activeCanvas
-    }
-
-    private func applyDrawingPolicyToAllCanvases() {
-        let policy: PKCanvasViewDrawingPolicy = pencilOnlyMode ? .pencilOnly : .anyInput
-        for canvas in pageToCanvas.values {
-            canvas.drawingPolicy = policy
-        }
-    }
-
-    private func saveDrawing(for canvas: PKCanvasView) {
-        guard let pageIndex = canvasToPageIndex[ObjectIdentifier(canvas)] else { return }
-        store.savePDFAnnotation(canvas.drawing, documentID: documentID, pageIndex: pageIndex)
-    }
-
-    private func refreshUndoState() {
-        guard let undoManager = currentFocusedCanvas()?.undoManager else {
-            controller.canUndo = false
-            controller.canRedo = false
-            toolPickerManager.updateUndoState(for: paneSlot, canUndo: false, canRedo: false)
-            return
-        }
-        controller.canUndo = undoManager.canUndo
-        controller.canRedo = undoManager.canRedo
-        toolPickerManager.updateUndoState(
-            for: paneSlot,
-            canUndo: controller.canUndo,
-            canRedo: controller.canRedo
-        )
+    func scrollViewDidEndZooming(_ scrollView: UIScrollView, with view: UIView?, atScale scale: CGFloat) {
+        syncPDFBackgroundTransform()
+        updateContentInsets()
     }
 }
 
@@ -472,36 +484,56 @@ struct PDFAnnotationCanvasView: UIViewRepresentable {
     let store: LibraryStore
     let controller: PDFEditorController
 
-    func makeCoordinator() -> PDFAnnotationCoordinator {
-        let coordinator = PDFAnnotationCoordinator(
-            documentID: documentID,
-            store: store,
-            controller: controller,
-            paneSlot: paneSlot,
-            toolPickerManager: toolPickerManager
-        )
-        controller.coordinator = coordinator
-        return coordinator
-    }
+    func makeUIView(context: Context) -> NiraPDFPageContainerView {
+        let container = NiraPDFPageContainerView()
+        container.paneSlot = paneSlot
+        container.toolPickerManager = toolPickerManager
+        container.controller = controller
+        container.store = store
+        container.setPencilOnly(pencilOnlyMode)
 
-    func makeUIView(context: Context) -> PDFView {
-        let pdfView = PDFView()
-        context.coordinator.pencilOnlyMode = pencilOnlyMode
-        context.coordinator.paneSlot = paneSlot
-        context.coordinator.attach(
-            to: pdfView,
+        controller.containerView = container
+        toolPickerManager.registerCanvas(container.canvasView, widthScale: 1.0)
+        toolPickerManager.registerUndoRedoHandlers(
+            for: paneSlot,
+            undo: { [weak controller] in controller?.undo() },
+            redo: { [weak controller] in controller?.redo() }
+        )
+
+        container.loadDocument(
+            documentID: documentID,
             pdfURL: pdfURL,
             initialPageIndex: initialPageIndex
         )
-        return pdfView
+        return container
     }
 
-    func updateUIView(_ uiView: PDFView, context: Context) {
-        context.coordinator.pencilOnlyMode = pencilOnlyMode
-        context.coordinator.paneSlot = paneSlot
+    func updateUIView(_ uiView: NiraPDFPageContainerView, context: Context) {
+        controller.containerView = uiView
+        uiView.paneSlot = paneSlot
+        uiView.toolPickerManager = toolPickerManager
+        uiView.controller = controller
+        uiView.store = store
+        uiView.setPencilOnly(pencilOnlyMode)
+
+        toolPickerManager.registerUndoRedoHandlers(
+            for: paneSlot,
+            undo: { [weak controller] in controller?.undo() },
+            redo: { [weak controller] in controller?.redo() }
+        )
+
+        // NEVER overwrite active canvasView.drawing on SwiftUI updates unless the document actually changed
+        if uiView.loadedDocumentID != documentID {
+            uiView.loadDocument(
+                documentID: documentID,
+                pdfURL: pdfURL,
+                initialPageIndex: initialPageIndex
+            )
+        }
     }
 
-    static func dismantleUIView(_ uiView: PDFView, coordinator: PDFAnnotationCoordinator) {
-        coordinator.detach()
+    static func dismantleUIView(_ uiView: NiraPDFPageContainerView, coordinator: ()) {
+        uiView.persistCurrentDrawingNow()
+        uiView.toolPickerManager?.unregisterCanvas(uiView.canvasView)
     }
 }
