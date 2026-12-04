@@ -74,11 +74,14 @@ struct NotebookEditorView: View {
             VStack(spacing: 0) {
                 if isSplitMode {
                     compactSplitToolbar(doc: doc, safeIndex: safeIndex, currentPage: currentPage)
+                    Divider()
                 } else {
                     fullTopToolbar(doc: doc, safeIndex: safeIndex, currentPage: currentPage)
+                    Divider()
+                    if toolPickerManager.isToolPickerVisible {
+                        CustomDrawingToolbarView(manager: toolPickerManager)
+                    }
                 }
-
-                Divider()
 
                 ZStack {
                     NotebookCanvasView(

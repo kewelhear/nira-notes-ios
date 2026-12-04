@@ -47,11 +47,14 @@ struct PDFEditorView: View {
                     VStack(spacing: 0) {
                         if isSplitMode {
                             compactSplitToolbar(doc: doc)
+                            Divider()
                         } else {
                             fullTopToolbar(doc: doc)
+                            Divider()
+                            if toolPickerManager.isToolPickerVisible {
+                                CustomDrawingToolbarView(manager: toolPickerManager)
+                            }
                         }
-
-                        Divider()
 
                         ZStack {
                             PDFAnnotationCanvasView(

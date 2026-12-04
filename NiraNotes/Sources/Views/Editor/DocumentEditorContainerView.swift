@@ -187,6 +187,10 @@ struct DocumentEditorContainerView: View {
 
             Divider()
 
+            if toolPickerManager.isToolPickerVisible {
+                CustomDrawingToolbarView(manager: toolPickerManager)
+            }
+
             GeometryReader { geometry in
                 let totalWidth = max(geometry.size.width, 1)
                 let contentWidth = max(totalWidth - dividerWidth, 1)

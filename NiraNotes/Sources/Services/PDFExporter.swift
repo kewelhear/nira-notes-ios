@@ -91,8 +91,7 @@ enum PDFExporter {
         let pageBounds = CGRect(origin: .zero, size: pageSize)
         let format = makeRendererFormat(title: title)
         let renderer = UIGraphicsPDFRenderer(bounds: pageBounds, format: format)
-        let traitStyle: UIUserInterfaceStyle = paperColor.isDark ? .dark : .light
-        let inkTraits = UITraitCollection(userInterfaceStyle: traitStyle)
+        let inkTraits = UITraitCollection(userInterfaceStyle: .light)
 
         try renderer.writePDF(to: outputURL) { context in
             for drawingURL in pageDrawingURLs {

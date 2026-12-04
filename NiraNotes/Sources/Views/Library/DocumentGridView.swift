@@ -1,6 +1,8 @@
 import SwiftUI
+import UniformTypeIdentifiers
 
 enum DocumentSortOrder: String, CaseIterable, Identifiable {
+    case custom
     case updatedDescending
     case titleAscending
     case createdDescending
@@ -9,6 +11,7 @@ enum DocumentSortOrder: String, CaseIterable, Identifiable {
 
     var displayName: String {
         switch self {
+        case .custom: return "Özel Sıralama"
         case .updatedDescending: return "Son Düzenlenen"
         case .titleAscending: return "Ada Göre (A-Z)"
         case .createdDescending: return "Oluşturma Tarihi"
@@ -18,17 +21,27 @@ enum DocumentSortOrder: String, CaseIterable, Identifiable {
 
 struct DocumentGridView: View {
     let title: String
-    let documents: [NoteDocument]
+    let isInsideFolder: Bool
+    let items: [LibraryGridItem]
     let store: LibraryStore
     @Binding var searchText: String
     @Binding var sortOrder: DocumentSortOrder
+    let onNavigateBackToRoot: (() -> Void)?
+    let onOpenFolder: (NoteFolder) -> Void
+    let onRenameFolder: (NoteFolder) -> Void
+    let onDeleteFolder: (NoteFolder) -> Void
     let onOpenDocument: (NoteDocument) -> Void
     let onNewNotebook: () -> Void
+    let onNewFolder: () -> Void
     let onImportPDF: () -> Void
 
     @State private var documentToRename: NoteDocument?
     @State private var renameInput: String = ""
     @State private var documentToDelete: NoteDocument?
+
+    // Drag & Drop state
+    @State private var draggedItemID: String?
+    @State private var highlightedFolderID: UUID?
 
     private let gridColumns = [
         GridItem(.adaptive(minimum: 185, maximum: 230), spacing: 18)
@@ -36,27 +49,27 @@ struct DocumentGridView: View {
 
     var body: some View {
         Group {
-            if documents.isEmpty {
+            if items.isEmpty {
                 emptyState
             } else {
                 ScrollView {
                     LazyVGrid(columns: gridColumns, spacing: 20) {
-                        ForEach(documents) { document in
-                            DocumentCardView(
-                                document: document,
-                                folder: store.folder(for: document.folderID),
-                                store: store,
-                                onOpen: {
-                                    onOpenDocument(document)
-                                },
-                                onRename: {
-                                    renameInput = document.title
-                                    documentToRename = document
-                                },
-                                onDelete: {
-                                    documentToDelete = document
+                        ForEach(items) { item in
+                            gridCell(for: item)
+                                .onDrag {
+                                    draggedItemID = item.id
+                                    return NSItemProvider(object: item.id as NSString)
                                 }
-                            )
+                                .onDrop(
+                                    of: [UTType.plainText, UTType.text],
+                                    delegate: LibraryGridDropDelegate(
+                                        targetItem: item,
+                                        store: store,
+                                        sortOrder: $sortOrder,
+                                        draggedItemID: $draggedItemID,
+                                        highlightedFolderID: $highlightedFolderID
+                                    )
+                                )
                         }
                     }
                     .padding(20)
@@ -68,9 +81,23 @@ struct DocumentGridView: View {
         .searchable(
             text: $searchText,
             placement: .navigationBarDrawer(displayMode: .always),
-            prompt: "Defter veya PDF ara..."
+            prompt: "Klasör, defter veya PDF ara..."
         )
         .toolbar {
+            if isInsideFolder, let onNavigateBackToRoot {
+                ToolbarItem(placement: .navigation) {
+                    Button {
+                        onNavigateBackToRoot()
+                    } label: {
+                        HStack(spacing: 4) {
+                            Image(systemName: "chevron.left")
+                                .fontWeight(.semibold)
+                            Text("Tüm Belgeler")
+                        }
+                    }
+                }
+            }
+
             ToolbarItemGroup(placement: .primaryAction) {
                 Menu {
                     Picker("Sıralama", selection: $sortOrder) {
@@ -80,6 +107,14 @@ struct DocumentGridView: View {
                     }
                 } label: {
                     Label("Sırala", systemImage: "arrow.up.arrow.down")
+                }
+
+                if !isInsideFolder {
+                    Button {
+                        onNewFolder()
+                    } label: {
+                        Label("Yeni Klasör", systemImage: "folder.badge.plus")
+                    }
                 }
 
                 Button {
@@ -136,14 +171,62 @@ struct DocumentGridView: View {
     }
 
     @ViewBuilder
+    private func gridCell(for item: LibraryGridItem) -> some View {
+        switch item {
+        case .folder(let folder):
+            FolderCardView(
+                folder: folder,
+                itemCount: store.documentCount(in: folder.id),
+                isDropTargeted: highlightedFolderID == folder.id,
+                onOpen: {
+                    onOpenFolder(folder)
+                },
+                onRename: {
+                    onRenameFolder(folder)
+                },
+                onChangeColor: { newColor in
+                    store.updateFolderColor(folder.id, to: newColor)
+                },
+                onDelete: {
+                    onDeleteFolder(folder)
+                }
+            )
+
+        case .document(let document):
+            DocumentCardView(
+                document: document,
+                folder: isInsideFolder ? nil : store.folder(for: document.folderID),
+                store: store,
+                onOpen: {
+                    onOpenDocument(document)
+                },
+                onRename: {
+                    renameInput = document.title
+                    documentToRename = document
+                },
+                onDelete: {
+                    documentToDelete = document
+                }
+            )
+        }
+    }
+
+    @ViewBuilder
     private var emptyState: some View {
         if !searchText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
             ContentUnavailableView.search(text: searchText)
         } else {
             ContentUnavailableView {
-                Label("Henüz Belge Yok", systemImage: "note.text")
+                Label(
+                    isInsideFolder ? "Bu Klasör Boş" : "Henüz Belge Yok",
+                    systemImage: isInsideFolder ? "folder" : "note.text"
+                )
             } description: {
-                Text("Yeni bir defter oluşturun veya Dosyalar uygulamasından PDF içe aktarın.")
+                Text(
+                    isInsideFolder
+                        ? "Bu klasörde yeni bir defter oluşturabilir, PDF içe aktarabilir veya ana dizinden sürükleyip bırakabilirsiniz."
+                        : "Yeni bir defter, klasör oluşturun veya Dosyalar uygulamasından PDF içe aktarın."
+                )
             } actions: {
                 HStack(spacing: 12) {
                     Button {
@@ -161,6 +244,94 @@ struct DocumentGridView: View {
                     .buttonStyle(.bordered)
                 }
             }
+        }
+    }
+}
+
+// MARK: - Drag & Drop Delegate (Move Into Folder + Custom Reordering)
+
+@MainActor
+private struct LibraryGridDropDelegate: DropDelegate {
+    let targetItem: LibraryGridItem
+    let store: LibraryStore
+    @Binding var sortOrder: DocumentSortOrder
+    @Binding var draggedItemID: String?
+    @Binding var highlightedFolderID: UUID?
+
+    func validateDrop(info: DropInfo) -> Bool {
+        info.hasItemsConforming(to: [UTType.plainText, UTType.text])
+    }
+
+    func dropEntered(info: DropInfo) {
+        guard let sourceID = draggedItemID, sourceID != targetItem.id else { return }
+
+        // If dragging a document over a folder: highlight the folder for drop-into-folder instead of shuffling it away
+        if case .folder(let targetFolder) = targetItem,
+           LibraryGridItem.parseDocumentID(from: sourceID) != nil {
+            withAnimation(.easeInOut(duration: 0.15)) {
+                highlightedFolderID = targetFolder.id
+            }
+            return
+        }
+
+        // Otherwise live-reorder in the unified grid
+        highlightedFolderID = nil
+        withAnimation(.spring(response: 0.28, dampingFraction: 0.82)) {
+            sortOrder = .custom
+            store.reorderGridItem(sourceID: sourceID, targetID: targetItem.id)
+        }
+    }
+
+    func dropExited(info: DropInfo) {
+        if case .folder(let targetFolder) = targetItem, highlightedFolderID == targetFolder.id {
+            withAnimation(.easeInOut(duration: 0.15)) {
+                highlightedFolderID = nil
+            }
+        }
+    }
+
+    func dropUpdated(info: DropInfo) -> DropProposal? {
+        DropProposal(operation: .move)
+    }
+
+    func performDrop(info: DropInfo) -> Bool {
+        let localDraggedID = draggedItemID
+        highlightedFolderID = nil
+        draggedItemID = nil
+
+        if let sourceID = localDraggedID {
+            handleCompletedDrop(sourceID: sourceID)
+            return true
+        }
+
+        // Fallback: read dragged ID asynchronously from NSItemProvider
+        if let provider = info.itemProviders(for: [UTType.plainText, UTType.text]).first {
+            provider.loadObject(ofClass: NSString.self) { object, _ in
+                guard let key = object as? String else { return }
+                Task { @MainActor in
+                    handleCompletedDrop(sourceID: key)
+                }
+            }
+            return true
+        }
+
+        return false
+    }
+
+    private func handleCompletedDrop(sourceID: String) {
+        guard sourceID != targetItem.id else { return }
+
+        if case .folder(let targetFolder) = targetItem,
+           let docID = LibraryGridItem.parseDocumentID(from: sourceID) {
+            withAnimation(.spring(response: 0.3, dampingFraction: 0.82)) {
+                store.moveDocument(docID, toFolder: targetFolder.id)
+            }
+            return
+        }
+
+        withAnimation(.spring(response: 0.28, dampingFraction: 0.82)) {
+            sortOrder = .custom
+            store.reorderGridItem(sourceID: sourceID, targetID: targetItem.id)
         }
     }
 }

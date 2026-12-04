@@ -85,6 +85,8 @@ final class PDFAnnotationCoordinator: NSObject, @preconcurrency PDFPageOverlayVi
     private weak var activeCanvas: PKCanvasView?
     private var isApplyingLoadedDrawing = false
     private var pageChangedObserver: NSObjectProtocol?
+    private var scaleChangedObserver: NSObjectProtocol?
+    private var pencilDoubleTapCoordinator: PencilDoubleTapCoordinator?
 
     init(
         documentID: UUID,
@@ -116,6 +118,21 @@ final class PDFAnnotationCoordinator: NSObject, @preconcurrency PDFPageOverlayVi
         }
         pdfView.addGestureRecognizer(focusRecognizer)
 
+        // Apple Pencil double-tap switches between active pen and eraser
+        let pencilCoordinator = PencilDoubleTapCoordinator { [weak self] in
+            self?.toolPickerManager.handlePencilDoubleTap()
+        }
+        self.pencilDoubleTapCoordinator = pencilCoordinator
+        let pencilInteraction = UIPencilInteraction()
+        pencilInteraction.delegate = pencilCoordinator
+        pdfView.addInteraction(pencilInteraction)
+
+        toolPickerManager.registerUndoRedoHandlers(
+            for: paneSlot,
+            undo: { [weak self] in self?.undoActiveCanvas() },
+            redo: { [weak self] in self?.redoActiveCanvas() }
+        )
+
         if let pdfDocument = PDFDocument(url: pdfURL) {
             pdfView.document = pdfDocument
             controller.pageCount = max(pdfDocument.pageCount, 1)
@@ -136,6 +153,16 @@ final class PDFAnnotationCoordinator: NSObject, @preconcurrency PDFPageOverlayVi
                 self?.handlePageChanged()
             }
         }
+
+        scaleChangedObserver = NotificationCenter.default.addObserver(
+            forName: .PDFViewScaleChanged,
+            object: pdfView,
+            queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                self?.updateAllCanvasSharpnessScales()
+            }
+        }
     }
 
     func detach() {
@@ -143,6 +170,10 @@ final class PDFAnnotationCoordinator: NSObject, @preconcurrency PDFPageOverlayVi
         if let observer = pageChangedObserver {
             NotificationCenter.default.removeObserver(observer)
             pageChangedObserver = nil
+        }
+        if let observer = scaleChangedObserver {
+            NotificationCenter.default.removeObserver(observer)
+            scaleChangedObserver = nil
         }
         for canvas in pageToCanvas.values {
             toolPickerManager.unregisterCanvas(canvas)
@@ -166,6 +197,7 @@ final class PDFAnnotationCoordinator: NSObject, @preconcurrency PDFPageOverlayVi
 
     func pdfView(_ view: PDFView, overlayViewFor page: PDFPage) -> UIView? {
         if let existing = pageToCanvas[page] {
+            applySharpnessScale(to: existing, in: view)
             return existing
         }
 
@@ -175,8 +207,12 @@ final class PDFAnnotationCoordinator: NSObject, @preconcurrency PDFPageOverlayVi
         canvas.isOpaque = false
         canvas.isScrollEnabled = false
         canvas.drawingPolicy = pencilOnlyMode ? .pencilOnly : .anyInput
+        // Always force .light so black and dark inks render in true colors regardless of iPadOS Dark Mode
         canvas.overrideUserInterfaceStyle = .light
         canvas.delegate = self
+        canvas.tool = toolPickerManager.currentPKTool
+
+        applySharpnessScale(to: canvas, in: view)
 
         let focusRecognizer = PassiveFocusGestureRecognizer { [weak self, weak canvas] in
             guard let self, let canvas else { return }
@@ -198,7 +234,9 @@ final class PDFAnnotationCoordinator: NSObject, @preconcurrency PDFPageOverlayVi
 
     func pdfView(_ pdfView: PDFView, willDisplayOverlayView overlayView: UIView, for page: PDFPage) {
         guard let canvas = overlayView as? PKCanvasView else { return }
+        canvas.overrideUserInterfaceStyle = .light
         canvas.drawingPolicy = pencilOnlyMode ? .pencilOnly : .anyInput
+        applySharpnessScale(to: canvas, in: pdfView)
         toolPickerManager.registerCanvas(canvas)
 
         if page == pdfView.currentPage || activeCanvas == nil {
@@ -289,6 +327,7 @@ final class PDFAnnotationCoordinator: NSObject, @preconcurrency PDFPageOverlayVi
     func resetZoom() {
         guard let pdfView else { return }
         pdfView.scaleFactor = pdfView.scaleFactorForSizeToFit
+        updateAllCanvasSharpnessScales()
     }
 
     func applyDisplayMode(continuous: Bool) {
@@ -318,10 +357,36 @@ final class PDFAnnotationCoordinator: NSObject, @preconcurrency PDFPageOverlayVi
 
         if let canvas = pageToCanvas[currentPage] {
             activeCanvas = canvas
+            applySharpnessScale(to: canvas, in: pdfView)
             refreshUndoState()
             if toolPickerManager.activePane == paneSlot {
                 toolPickerManager.focus(canvas: canvas, in: paneSlot)
             }
+        }
+    }
+
+    private func updateAllCanvasSharpnessScales() {
+        guard let pdfView else { return }
+        for canvas in pageToCanvas.values {
+            applySharpnessScale(to: canvas, in: pdfView)
+        }
+    }
+
+    private func applySharpnessScale(to canvas: PKCanvasView, in pdfView: PDFView) {
+        let screenScale = pdfView.window?.screen.scale ?? UIScreen.main.scale
+        let baseScale = max(pdfView.scaleFactorForSizeToFit, 0.25)
+        let relativeZoom = max(1.0, pdfView.scaleFactor / baseScale)
+        let targetScale = min(screenScale * relativeZoom, screenScale * 3.0)
+
+        canvas.contentScaleFactor = targetScale
+        canvas.layer.contentsScale = targetScale
+        canvas.layer.shouldRasterize = false
+
+        for subview in canvas.subviews {
+            subview.contentScaleFactor = targetScale
+            subview.layer.contentsScale = targetScale
+            subview.layer.shouldRasterize = false
+            subview.setNeedsDisplay()
         }
     }
 
@@ -348,10 +413,16 @@ final class PDFAnnotationCoordinator: NSObject, @preconcurrency PDFPageOverlayVi
         guard let undoManager = currentFocusedCanvas()?.undoManager else {
             controller.canUndo = false
             controller.canRedo = false
+            toolPickerManager.updateUndoState(for: paneSlot, canUndo: false, canRedo: false)
             return
         }
         controller.canUndo = undoManager.canUndo
         controller.canRedo = undoManager.canRedo
+        toolPickerManager.updateUndoState(
+            for: paneSlot,
+            canUndo: controller.canUndo,
+            canRedo: controller.canRedo
+        )
     }
 }
 

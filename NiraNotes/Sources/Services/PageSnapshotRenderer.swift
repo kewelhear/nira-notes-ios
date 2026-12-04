@@ -24,7 +24,7 @@ enum PageSnapshotRenderer {
             format.opaque = true
 
             let renderer = UIGraphicsImageRenderer(size: pageSize, format: format)
-            let inkTraits = UITraitCollection(userInterfaceStyle: paperColor.isDark ? .dark : .light)
+            let inkTraits = UITraitCollection(userInterfaceStyle: .light)
 
             return renderer.image { context in
                 PaperTemplateRenderer.draw(

@@ -14,7 +14,7 @@ struct LibraryRootView: View {
 
     @State private var selectedDestination: SidebarDestination? = .allDocuments
     @State private var searchText: String = ""
-    @State private var sortOrder: DocumentSortOrder = .updatedDescending
+    @State private var sortOrder: DocumentSortOrder = .custom
 
     @State private var showNewNotebookSheet: Bool = false
     @State private var showNewFolderSheet: Bool = false
@@ -44,43 +44,65 @@ struct LibraryRootView: View {
         }
     }
 
-    private var filteredDocuments: [NoteDocument] {
-        let base: [NoteDocument]
+    private var unifiedGridItems: [LibraryGridItem] {
+        let query = searchText.trimmingCharacters(in: .whitespacesAndNewlines)
+        var rawItems: [LibraryGridItem] = []
+
         switch selectedDestination {
         case .allDocuments, .none:
-            base = store.documents
-        case .favorites:
-            base = store.documents.filter(\.isFavorite)
-        case .folder(let id):
-            base = store.documents.filter { $0.folderID == id }
-        }
+            // Unified root view: Folders + root-level Documents together in one grid
+            let matchingFolders: [NoteFolder]
+            let matchingDocs: [NoteDocument]
 
-        let query = searchText.trimmingCharacters(in: .whitespacesAndNewlines)
-        let searched: [NoteDocument]
-        if query.isEmpty {
-            searched = base
-        } else {
-            searched = base.filter { doc in
-                if doc.title.localizedCaseInsensitiveContains(query) {
-                    return true
+            if query.isEmpty {
+                matchingFolders = store.folders
+                matchingDocs = store.documents.filter { $0.folderID == nil }
+            } else {
+                matchingFolders = store.folders.filter {
+                    $0.name.localizedCaseInsensitiveContains(query)
                 }
-                if let folder = store.folder(for: doc.folderID),
-                   folder.name.localizedCaseInsensitiveContains(query) {
-                    return true
+                matchingDocs = store.documents.filter { doc in
+                    if doc.title.localizedCaseInsensitiveContains(query) {
+                        return true
+                    }
+                    if let folder = store.folder(for: doc.folderID),
+                       folder.name.localizedCaseInsensitiveContains(query) {
+                        return true
+                    }
+                    return false
                 }
-                return false
             }
+
+            rawItems = matchingFolders.map { .folder($0) } + matchingDocs.map { .document($0) }
+
+        case .favorites:
+            let favDocs = store.documents.filter { doc in
+                guard doc.isFavorite else { return false }
+                guard !query.isEmpty else { return true }
+                return doc.title.localizedCaseInsensitiveContains(query)
+            }
+            rawItems = favDocs.map { .document($0) }
+
+        case .folder(let folderID):
+            let folderDocs = store.documents.filter { doc in
+                guard doc.folderID == folderID else { return false }
+                guard !query.isEmpty else { return true }
+                return doc.title.localizedCaseInsensitiveContains(query)
+            }
+            rawItems = folderDocs.map { .document($0) }
         }
 
         switch sortOrder {
+        case .custom:
+            return rawItems.sorted { store.orderIndex(for: $0.id) < store.orderIndex(for: $1.id) }
         case .updatedDescending:
-            return searched.sorted { $0.updatedAt > $1.updatedAt }
+            return rawItems.sorted { $0.sortUpdatedAt > $1.sortUpdatedAt }
         case .titleAscending:
-            return searched.sorted {
+            return rawItems.sorted {
                 $0.title.localizedCaseInsensitiveCompare($1.title) == .orderedAscending
             }
         case .createdDescending:
-            return searched.sorted { $0.createdAt > $1.createdAt }
+            return rawItems.sorted { $0.sortCreatedAt > $1.sortCreatedAt }
         }
     }
 
@@ -196,15 +218,32 @@ struct LibraryRootView: View {
         } detail: {
             DocumentGridView(
                 title: currentTitle,
-                documents: filteredDocuments,
+                isInsideFolder: currentFolderID != nil,
+                items: unifiedGridItems,
                 store: store,
                 searchText: $searchText,
                 sortOrder: $sortOrder,
+                onNavigateBackToRoot: currentFolderID != nil ? {
+                    selectedDestination = .allDocuments
+                } : nil,
+                onOpenFolder: { folder in
+                    selectedDestination = .folder(folder.id)
+                },
+                onRenameFolder: { folder in
+                    renameFolderText = folder.name
+                    folderToRename = folder
+                },
+                onDeleteFolder: { folder in
+                    folderToDelete = folder
+                },
                 onOpenDocument: { doc in
                     activeDocument = doc
                 },
                 onNewNotebook: {
                     showNewNotebookSheet = true
+                },
+                onNewFolder: {
+                    showNewFolderSheet = true
                 },
                 onImportPDF: {
                     showPDFImporter = true
@@ -231,8 +270,7 @@ struct LibraryRootView: View {
         }
         .sheet(isPresented: $showNewFolderSheet) {
             NewFolderSheet { name, color in
-                let created = store.createFolder(name: name, color: color)
-                selectedDestination = .folder(created.id)
+                _ = store.createFolder(name: name, color: color)
             }
         }
         .fileImporter(

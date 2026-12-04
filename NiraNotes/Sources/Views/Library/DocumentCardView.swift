@@ -121,11 +121,19 @@ struct DocumentCardView: View {
                 Label("Yeniden Adlandır", systemImage: "pencil")
             }
 
+            if document.folderID != nil {
+                Button {
+                    store.moveDocument(document.id, toFolder: nil)
+                } label: {
+                    Label("Ana Dizine Taşı", systemImage: "arrow.uturn.left.circle")
+                }
+            }
+
             Menu {
                 Button {
                     store.moveDocument(document.id, toFolder: nil)
                 } label: {
-                    Label("Klasörsüz", systemImage: document.folderID == nil ? "checkmark" : "tray")
+                    Label("Ana Dizin (Klasörsüz)", systemImage: document.folderID == nil ? "checkmark" : "tray")
                 }
 
                 if !store.folders.isEmpty {

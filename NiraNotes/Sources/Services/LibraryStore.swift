@@ -8,6 +8,7 @@ import PencilKit
 final class LibraryStore {
     var folders: [NoteFolder] = []
     var documents: [NoteDocument] = []
+    var itemOrder: [String] = []
     var errorMessage: String?
 
     var pencilOnlyMode: Bool {
@@ -64,6 +65,7 @@ final class LibraryStore {
         guard fileManager.fileExists(atPath: indexFileURL.path) else {
             folders = []
             documents = []
+            itemOrder = []
             saveIndex()
             return
         }
@@ -73,19 +75,77 @@ final class LibraryStore {
             let index = try decoder.decode(LibraryIndex.self, from: data)
             folders = index.folders
             documents = index.documents
+            itemOrder = index.itemOrder
+            reconcileItemOrder()
         } catch {
             errorMessage = "Kütüphane indeksi okunamadı: \(error.localizedDescription)"
         }
     }
 
     private func saveIndex() {
-        let index = LibraryIndex(schemaVersion: 1, folders: folders, documents: documents)
+        reconcileItemOrder()
+        let index = LibraryIndex(
+            schemaVersion: 2,
+            folders: folders,
+            documents: documents,
+            itemOrder: itemOrder
+        )
         do {
             let data = try encoder.encode(index)
             try data.write(to: indexFileURL, options: [.atomic])
         } catch {
             errorMessage = "Kütüphane indeksi kaydedilemedi: \(error.localizedDescription)"
         }
+    }
+
+    /// Ensures `itemOrder` contains every existing folder/document exactly once without stale IDs.
+    private func reconcileItemOrder() {
+        let validKeys = Set(
+            folders.map { LibraryGridItem.folderKey($0.id) }
+            + documents.map { LibraryGridItem.documentKey($0.id) }
+        )
+
+        var seen = Set<String>()
+        var cleaned: [String] = []
+        for key in itemOrder where validKeys.contains(key) {
+            if seen.insert(key).inserted {
+                cleaned.append(key)
+            }
+        }
+
+        // Append any newly discovered folders first, then documents
+        for folder in folders {
+            let key = LibraryGridItem.folderKey(folder.id)
+            if seen.insert(key).inserted {
+                cleaned.append(key)
+            }
+        }
+        for doc in documents {
+            let key = LibraryGridItem.documentKey(doc.id)
+            if seen.insert(key).inserted {
+                cleaned.append(key)
+            }
+        }
+
+        itemOrder = cleaned
+    }
+
+    // MARK: - Custom Grid Ordering
+
+    func orderIndex(for itemID: String) -> Int {
+        itemOrder.firstIndex(of: itemID) ?? Int.max
+    }
+
+    func reorderGridItem(sourceID: String, targetID: String) {
+        guard sourceID != targetID else { return }
+        reconcileItemOrder()
+        guard let fromIndex = itemOrder.firstIndex(of: sourceID),
+              let toIndex = itemOrder.firstIndex(of: targetID) else {
+            return
+        }
+        let moved = itemOrder.remove(at: fromIndex)
+        itemOrder.insert(moved, at: toIndex)
+        saveIndex()
     }
 
     // MARK: - Directory Helpers
@@ -146,7 +206,8 @@ final class LibraryStore {
             name: trimmed.isEmpty ? "Yeni Klasör" : trimmed,
             color: color
         )
-        folders.append(folder)
+        folders.insert(folder, at: 0)
+        itemOrder.insert(LibraryGridItem.folderKey(folder.id), at: 0)
         saveIndex()
         return folder
     }
@@ -168,6 +229,7 @@ final class LibraryStore {
 
     func deleteFolder(_ folderID: UUID) {
         folders.removeAll { $0.id == folderID }
+        itemOrder.removeAll { $0 == LibraryGridItem.folderKey(folderID) }
         for index in documents.indices where documents[index].folderID == folderID {
             documents[index].folderID = nil
         }
@@ -207,6 +269,7 @@ final class LibraryStore {
         }
 
         documents.insert(doc, at: 0)
+        itemOrder.insert(LibraryGridItem.documentKey(doc.id), at: 0)
         saveIndex()
         return doc
     }
@@ -258,6 +321,7 @@ final class LibraryStore {
         )
 
         documents.insert(document, at: 0)
+        itemOrder.insert(LibraryGridItem.documentKey(document.id), at: 0)
         saveIndex()
         return document
     }
@@ -269,6 +333,7 @@ final class LibraryStore {
         }
         ThumbnailGenerator.shared.invalidate(documentID: documentID)
         documents.removeAll { $0.id == documentID }
+        itemOrder.removeAll { $0 == LibraryGridItem.documentKey(documentID) }
         saveIndex()
     }
 
