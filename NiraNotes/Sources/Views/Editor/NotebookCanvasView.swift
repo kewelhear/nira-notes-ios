@@ -61,10 +61,22 @@ final class NiraDocumentScrollView: UIScrollView, UIGestureRecognizerDelegate {
 }
 
 /// Shared internal supersampling scale for `PKCanvasView` across both Notebook and PDF editors.
-/// Each `PKCanvasView` runs at `pageSize * 2.5` bounds scaled down by `1 / 2.5` via `transform`
-/// so PencilKit's Metal renderer always rasterizes razor-sharp Retina ink even at 3x–4x zoom.
+/// Runs up to `2.5x` for standard pages (A4, A5, B5, US Letter, 16:9) and dynamically caps
+/// larger pages (A3, large PDFs) so no canvas dimension exceeds `4096 pt` to keep memory lean.
 enum NiraCanvasScale {
     static let multiplier: CGFloat = 2.5
+    static let maxEdgeLength: CGFloat = 4096.0
+
+    nonisolated static func multiplier(for pageSize: CGSize) -> CGFloat {
+        let maxEdge = max(pageSize.width, pageSize.height, 1.0)
+        let safeCap = maxEdgeLength / maxEdge
+        return min(max(safeCap, 1.0), multiplier)
+    }
+}
+
+struct NotebookPageRenderConfig: Equatable, Sendable {
+    let id: UUID
+    let style: PaperTemplateStyle
 }
 
 @MainActor
@@ -208,33 +220,42 @@ final class NotebookPageSlotView: UIView, PKCanvasViewDelegate {
     private(set) var pageIndex: Int = 0
     private(set) var pageID: UUID?
 
-    var pageSize: CGSize = PageOrientation.portrait.pageSize {
+    var paperStyle: PaperTemplateStyle = PaperTemplateStyle() {
         didSet {
-            if abs(oldValue.width - pageSize.width) > 0.5 || abs(oldValue.height - pageSize.height) > 0.5 {
-                paperView.pageSize = pageSize
-                imageLayerController.updatePageCanvasSize(pageSize)
+            guard oldValue != paperStyle else { return }
+            let oldSize = oldValue.pageSize
+            let newSize = paperStyle.pageSize
+            let oldMult = NiraCanvasScale.multiplier(for: oldSize)
+            let newMult = NiraCanvasScale.multiplier(for: newSize)
+
+            paperView.apply(style: paperStyle)
+
+            if abs(oldSize.width - newSize.width) > 0.5 || abs(oldSize.height - newSize.height) > 0.5 {
+                // If supersampling multiplier changed (e.g. A4 2.5x <-> A3 2.43x), preserve ink alignment
+                if abs(oldMult - newMult) > 0.005, !canvasView.drawing.strokes.isEmpty {
+                    let ratio = newMult / max(oldMult, 0.01)
+                    isUpdatingFromCanvas = true
+                    canvasView.drawing = canvasView.drawing.transformed(
+                        using: CGAffineTransform(scaleX: ratio, y: ratio)
+                    )
+                    isUpdatingFromCanvas = false
+                }
+                imageLayerController.updatePageCanvasSize(newSize)
+                toolPickerManager?.updateWidthScale(newMult, for: canvasView)
                 syncChildFrames()
             }
         }
     }
 
-    var paperColor: PaperColor = .white {
-        didSet {
-            if oldValue != paperColor {
-                paperView.paperColor = paperColor
-            }
-        }
+    var pageSize: CGSize {
+        paperStyle.pageSize
     }
 
-    var paperTemplate: PaperTemplate = .lined {
-        didSet {
-            if oldValue != paperTemplate {
-                paperView.paperTemplate = paperTemplate
-            }
-        }
+    var canvasScaleMultiplier: CGFloat {
+        NiraCanvasScale.multiplier(for: pageSize)
     }
 
-    var onDrawingChanged: ((UUID, PKDrawing) -> Void)?
+    var onDrawingChanged: ((UUID, PKDrawing, CGFloat) -> Void)?
     var onUndoStateChanged: (() -> Void)?
     var onPageBecameActive: ((Int, UUID) -> Void)?
 
@@ -261,9 +282,7 @@ final class NotebookPageSlotView: UIView, PKCanvasViewDelegate {
         backgroundColor = .clear
         clipsToBounds = false
 
-        paperView.pageSize = pageSize
-        paperView.paperColor = paperColor
-        paperView.paperTemplate = paperTemplate
+        paperView.apply(style: paperStyle)
         addSubview(paperView)
 
         canvasView.backgroundColor = .clear
@@ -358,9 +377,9 @@ final class NotebookPageSlotView: UIView, PKCanvasViewDelegate {
             translationOverlayView.frame = rect
         }
 
-        // 2.5x supersampled PKCanvasView: bounds = pageSize * 2.5, scaled down by 1/2.5 via transform
-        // so PencilKit Metal rasterizes razor-sharp Retina strokes even at 2.5x–4x scroll zoom.
-        let m = NiraCanvasScale.multiplier
+        // Dynamic supersampled PKCanvasView: up to 2.5x, capped at max 4096 pt edge for large A3 pages
+        // so PencilKit Metal rasterizes razor-sharp Retina strokes without bloating RAM.
+        let m = NiraCanvasScale.multiplier(for: rect.size)
         let hiResSize = CGSize(width: (rect.width * m).rounded(), height: (rect.height * m).rounded())
         let hiResBounds = CGRect(origin: .zero, size: hiResSize)
         let targetTransform = CGAffineTransform(scaleX: 1.0 / m, y: 1.0 / m)
@@ -391,7 +410,7 @@ final class NotebookPageSlotView: UIView, PKCanvasViewDelegate {
 
     func applyZoomCrispness(scale: CGFloat) {
         guard !isActivelyDrawing else { return }
-        // PKCanvasView is natively 2.5x supersampled; only update paper template vector draw & translation text.
+        // PKCanvasView is natively supersampled; only update paper template vector draw & translation text.
         let screenScale = window?.screen.scale ?? UIScreen.main.scale
         let targetScale = min(max(scale * screenScale, screenScale), 6.0)
         if abs(paperView.contentScaleFactor - targetScale) > 0.08 {
@@ -430,6 +449,7 @@ final class NotebookPageSlotView: UIView, PKCanvasViewDelegate {
         pageLoadGeneration += 1
         let expectedGeneration = pageLoadGeneration
         let targetPageSize = pageSize
+        let targetMultiplier = canvasScaleMultiplier
 
         isLoadingDrawing = true
         canvasView.drawing = PKDrawing()
@@ -455,7 +475,7 @@ final class NotebookPageSlotView: UIView, PKCanvasViewDelegate {
                 return LibraryStore.toSupersampledDrawing(
                     raw,
                     pageSize: targetPageSize,
-                    multiplier: NiraCanvasScale.multiplier
+                    multiplier: targetMultiplier
                 )
             }.value
 
@@ -505,7 +525,7 @@ final class NotebookPageSlotView: UIView, PKCanvasViewDelegate {
         guard hasUnsavedChanges, let pageID else { return }
         hasUnsavedChanges = false
         isUpdatingFromCanvas = true
-        onDrawingChanged?(pageID, canvasView.drawing)
+        onDrawingChanged?(pageID, canvasView.drawing, canvasScaleMultiplier)
         isUpdatingFromCanvas = false
     }
 
@@ -560,9 +580,9 @@ private struct NotebookTranslationState {
 }
 
 /// Single native UIKit `UIScrollView` continuous vertical notebook container.
-/// Stacks all notebook pages vertically with 16 pt spacing inside one zoomable `pagesContentView`,
-/// handles all scrolling & 2-finger pinch-zoom smoothly (`0.75x`–`4.0x`, `bouncesZoom = true`,
-/// `decelerationRate = .normal`), and virtualizes off-screen pages outside the visible `±1` window.
+/// Stacks all notebook pages (including mixed page sizes and custom per-page templates) vertically
+/// with 16 pt spacing inside one zoomable `pagesContentView`, handles smooth `0.75x`–`4.0x` zoom,
+/// and virtualizes off-screen pages outside the visible `±1` window.
 final class NiraNotebookScrollContainerView: UIView, UIScrollViewDelegate {
     let scrollView = NiraDocumentScrollView()
     let pagesContentView = UIView()
@@ -575,10 +595,7 @@ final class NiraNotebookScrollContainerView: UIView, UIScrollViewDelegate {
     var onAddPageAtEnd: (() -> Void)?
 
     private var documentID: UUID?
-    private var pageIDs: [UUID] = []
-    private var paperColor: PaperColor = .white
-    private var paperTemplate: PaperTemplate = .lined
-    private var pageSize: CGSize = PageOrientation.portrait.pageSize
+    private var pages: [NotebookPageRenderConfig] = []
     private var pencilOnlyMode: Bool = false
     private var pendingInitialPageIndex: Int = 0
 
@@ -697,19 +714,16 @@ final class NiraNotebookScrollContainerView: UIView, UIScrollViewDelegate {
 
     func configure(
         documentID: UUID,
-        pageIDs: [UUID],
+        pages: [NotebookPageRenderConfig],
         initialPageIndex: Int,
-        paperColor: PaperColor,
-        paperTemplate: PaperTemplate,
-        orientation: PageOrientation,
         pencilOnlyMode: Bool
     ) {
         let isNewDocument = self.documentID != documentID
-        let newPageSize = orientation.pageSize
-        let pageSizeChanged = abs(self.pageSize.width - newPageSize.width) > 0.5
-            || abs(self.pageSize.height - newPageSize.height) > 0.5
-        let pagesChanged = self.pageIDs != pageIDs
-        let styleChanged = self.paperColor != paperColor || self.paperTemplate != paperTemplate
+        let oldIDs = self.pages.map(\.id)
+        let newIDs = pages.map(\.id)
+        let idsChanged = oldIDs != newIDs
+        let sizesChanged = self.pages.map { $0.style.pageSize } != pages.map { $0.style.pageSize }
+        let anyStyleChanged = self.pages != pages
         let policyChanged = self.pencilOnlyMode != pencilOnlyMode
 
         if isNewDocument {
@@ -717,27 +731,23 @@ final class NiraNotebookScrollContainerView: UIView, UIScrollViewDelegate {
             unmountAllSlots()
             translationState = nil
             self.documentID = documentID
-            self.pendingInitialPageIndex = max(0, min(initialPageIndex, max(pageIDs.count - 1, 0)))
+            self.pendingInitialPageIndex = max(0, min(initialPageIndex, max(pages.count - 1, 0)))
             self.activePageIndex = self.pendingInitialPageIndex
             self.hasAppliedInitialFit = false
             controller?.syncCurrentPageIndexAsync(self.activePageIndex)
         }
 
-        self.paperColor = paperColor
-        self.paperTemplate = paperTemplate
-        self.pageSize = newPageSize
         self.pencilOnlyMode = pencilOnlyMode
 
         if isNewDocument || policyChanged {
             applyPencilOnlyPolicy()
         }
 
-        if isNewDocument || pagesChanged || pageSizeChanged {
-            // Reconcile mounted slots if pages were added/deleted/reordered
-            if !isNewDocument {
-                reconcileMountedSlots(oldIDs: self.pageIDs, newIDs: pageIDs)
+        if isNewDocument || idsChanged || sizesChanged {
+            if !isNewDocument && idsChanged {
+                reconcileMountedSlots(oldIDs: oldIDs, newIDs: newIDs)
             }
-            self.pageIDs = pageIDs
+            self.pages = pages
             rebuildPageLayoutPreservingViewport()
             if !isNewDocument {
                 updateVisiblePages(force: true)
@@ -751,16 +761,15 @@ final class NiraNotebookScrollContainerView: UIView, UIScrollViewDelegate {
                 updateVisiblePages(force: true)
                 activeSlotView?.requestFocus()
             }
-        }
-
-        if styleChanged {
-            for placeholder in placeholderViews {
-                placeholder.backgroundColor = paperColor.uiColor
-            }
-            for slot in mountedSlots.values {
-                slot.paperColor = paperColor
-                slot.paperTemplate = paperTemplate
-                slot.pageSize = newPageSize
+        } else if anyStyleChanged {
+            self.pages = pages
+            for (idx, cfg) in pages.enumerated() {
+                if idx < placeholderViews.count {
+                    placeholderViews[idx].backgroundColor = cfg.style.paperColor.uiColor
+                }
+                if let slot = mountedSlots[idx] {
+                    slot.paperStyle = cfg.style
+                }
             }
         }
     }
@@ -795,12 +804,12 @@ final class NiraNotebookScrollContainerView: UIView, UIScrollViewDelegate {
 
     private func rebuildPageLayoutPreservingViewport() {
         // Rebuild placeholder views count
-        while placeholderViews.count > pageIDs.count {
+        while placeholderViews.count > pages.count {
             placeholderViews.removeLast().removeFromSuperview()
         }
-        while placeholderViews.count < pageIDs.count {
+        while placeholderViews.count < pages.count {
             let v = UIView()
-            v.backgroundColor = paperColor.uiColor
+            v.backgroundColor = .white
             v.layer.cornerRadius = 4
             v.layer.shadowColor = UIColor.black.cgColor
             v.layer.shadowOpacity = 0.12
@@ -811,25 +820,27 @@ final class NiraNotebookScrollContainerView: UIView, UIScrollViewDelegate {
             placeholderViews.append(v)
         }
 
-        let contentWidth = ceil(max(pageSize.width, 320))
+        let maxPageWidth = pages.map { $0.style.pageSize.width }.max() ?? PageSizePreset.a4.size(for: .portrait).width
+        let contentWidth = ceil(max(maxPageWidth, 320))
         var frames: [CGRect] = []
-        frames.reserveCapacity(pageIDs.count)
+        frames.reserveCapacity(pages.count)
 
         var y = topPadding
-        for i in 0..<pageIDs.count {
-            let x = ((contentWidth - pageSize.width) * 0.5).rounded()
-            let frame = CGRect(x: x, y: y.rounded(), width: pageSize.width, height: pageSize.height).integral
+        for (i, cfg) in pages.enumerated() {
+            let pSize = cfg.style.pageSize
+            let x = ((contentWidth - pSize.width) * 0.5).rounded()
+            let frame = CGRect(x: x, y: y.rounded(), width: pSize.width, height: pSize.height).integral
             frames.append(frame)
             placeholderViews[i].frame = frame
-            placeholderViews[i].backgroundColor = paperColor.uiColor
+            placeholderViews[i].backgroundColor = cfg.style.paperColor.uiColor
             y = frame.maxY
-            if i < pageIDs.count - 1 {
+            if i < pages.count - 1 {
                 y += pageSpacing
             }
         }
         pageFrames = frames
 
-        let buttonWidth = min(pageSize.width * 0.55, 340).rounded()
+        let buttonWidth = min(maxPageWidth * 0.55, 340).rounded()
         addPageButton.frame = CGRect(
             x: ((contentWidth - buttonWidth) * 0.5).rounded(),
             y: (y + addButtonTopGap).rounded(),
@@ -853,9 +864,9 @@ final class NiraNotebookScrollContainerView: UIView, UIScrollViewDelegate {
             height: (baseContentSize.height * currentZoom).rounded()
         )
 
-        for (idx, slot) in mountedSlots where idx < pageFrames.count {
+        for (idx, slot) in mountedSlots where idx < pageFrames.count && idx < pages.count {
             slot.frame = pageFrames[idx]
-            slot.pageSize = pageSize
+            slot.paperStyle = pages[idx].style
         }
 
         updateZoomLimitsForViewport()
@@ -866,8 +877,8 @@ final class NiraNotebookScrollContainerView: UIView, UIScrollViewDelegate {
 
     private func computeMinZoomScale() -> CGFloat {
         guard bounds.width > 10, baseContentSize.width > 0 else { return 0.75 }
-        let fitWidth = max((bounds.width - 32) / baseContentSize.width, 0.35)
-        // Standard full-screen min zoom is 0.75; allow smaller only in narrow Split View panes so page width still fits
+        let fitWidth = max((bounds.width - 32) / baseContentSize.width, 0.30)
+        // Standard full-screen min zoom is 0.75; allow smaller in narrow Split View panes or A3 pages so full width fits
         return min(0.75, fitWidth)
     }
 
@@ -961,11 +972,13 @@ final class NiraNotebookScrollContainerView: UIView, UIScrollViewDelegate {
         }
 
         // Mount slots newly inside the ±1 window
-        for idx in mountStart...mountEnd where idx < pageIDs.count {
-            let pid = pageIDs[idx]
+        for idx in mountStart...mountEnd where idx < pages.count {
+            let cfg = pages[idx]
+            let pid = cfg.id
             if let existing = mountedSlots[idx] {
-                if force || existing.pageID != pid {
+                if force || existing.pageID != pid || existing.paperStyle != cfg.style {
                     existing.frame = pageFrames[idx]
+                    existing.paperStyle = cfg.style
                     existing.loadPage(
                         pageIndex: idx,
                         pageID: pid,
@@ -979,17 +992,15 @@ final class NiraNotebookScrollContainerView: UIView, UIScrollViewDelegate {
                 slot.store = store
                 slot.paneSlot = paneSlot
                 slot.toolPickerManager = toolPickerManager
-                slot.pageSize = pageSize
-                slot.paperColor = paperColor
-                slot.paperTemplate = paperTemplate
+                slot.paperStyle = cfg.style
                 slot.setPencilOnly(pencilOnlyMode)
 
-                slot.onDrawingChanged = { [weak self] pageID, drawing in
+                slot.onDrawingChanged = { [weak self] pageID, drawing, scale in
                     self?.store?.saveNotebookDrawing(
                         drawing,
                         documentID: documentID,
                         pageID: pageID,
-                        canvasScale: NiraCanvasScale.multiplier
+                        canvasScale: scale
                     )
                 }
                 slot.onUndoStateChanged = { [weak self] in
@@ -1003,7 +1014,7 @@ final class NiraNotebookScrollContainerView: UIView, UIScrollViewDelegate {
                 pagesContentView.bringSubviewToFront(addPageButton)
                 mountedSlots[idx] = slot
 
-                toolPickerManager?.registerCanvas(slot.canvasView, widthScale: NiraCanvasScale.multiplier)
+                toolPickerManager?.registerCanvas(slot.canvasView, widthScale: slot.canvasScaleMultiplier)
                 slot.loadPage(
                     pageIndex: idx,
                     pageID: pid,
@@ -1018,7 +1029,7 @@ final class NiraNotebookScrollContainerView: UIView, UIScrollViewDelegate {
     }
 
     private func setActivePageIndex(_ index: Int) {
-        let clamped = min(max(index, 0), max(pageIDs.count - 1, 0))
+        let clamped = min(max(index, 0), max(pages.count - 1, 0))
         guard activePageIndex != clamped else { return }
         activePageIndex = clamped
         controller?.syncCurrentPageIndexAsync(clamped)
@@ -1050,7 +1061,7 @@ final class NiraNotebookScrollContainerView: UIView, UIScrollViewDelegate {
     }
 
     func scrollToPage(id: UUID, animated: Bool) {
-        guard let idx = pageIDs.firstIndex(of: id) else { return }
+        guard let idx = pages.firstIndex(where: { $0.id == id }) else { return }
         scrollToPage(idx, animated: animated)
     }
 
@@ -1192,14 +1203,11 @@ final class NiraNotebookScrollContainerView: UIView, UIScrollViewDelegate {
     }
 }
 
-/// Native single-`UIScrollView` continuous vertical notebook canvas.
+/// Native single-`UIScrollView` continuous vertical notebook canvas supporting per-page sizes & templates.
 struct NotebookCanvasView: UIViewRepresentable {
     let documentID: UUID
-    let pageIDs: [UUID]
+    let pages: [NotebookPageRenderConfig]
     let initialPageIndex: Int
-    let paperColor: PaperColor
-    let paperTemplate: PaperTemplate
-    let orientation: PageOrientation
     let pencilOnlyMode: Bool
     let paneSlot: EditorPaneSlot
     let toolPickerManager: WorkspaceToolPickerManager
@@ -1227,11 +1235,8 @@ struct NotebookCanvasView: UIViewRepresentable {
 
         container.configure(
             documentID: documentID,
-            pageIDs: pageIDs,
+            pages: pages,
             initialPageIndex: initialPageIndex,
-            paperColor: paperColor,
-            paperTemplate: paperTemplate,
-            orientation: orientation,
             pencilOnlyMode: pencilOnlyMode
         )
         return container
@@ -1260,11 +1265,8 @@ struct NotebookCanvasView: UIViewRepresentable {
         // Never touches zoomScale or contentOffset on SwiftUI state refreshes
         uiView.configure(
             documentID: documentID,
-            pageIDs: pageIDs,
+            pages: pages,
             initialPageIndex: initialPageIndex,
-            paperColor: paperColor,
-            paperTemplate: paperTemplate,
-            orientation: orientation,
             pencilOnlyMode: pencilOnlyMode
         )
     }

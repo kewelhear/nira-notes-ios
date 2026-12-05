@@ -33,24 +33,19 @@ enum PDFExporter {
                 throw PDFExportError.emptyDocument
             }
 
-            let pageItems: [(drawingURL: URL, imagesMetadataURL: URL)] = document.pages.map { page in
+            let pageItems: [(drawingURL: URL, imagesMetadataURL: URL, style: PaperTemplateStyle)] = document.pages.map { page in
                 (
                     drawingURL: store.notebookDrawingURL(documentID: document.id, pageID: page.id),
-                    imagesMetadataURL: store.notebookImagesMetadataURL(documentID: document.id, pageID: page.id)
+                    imagesMetadataURL: store.notebookImagesMetadataURL(documentID: document.id, pageID: page.id),
+                    style: document.effectiveStyle(for: page)
                 )
             }
             let imagesDir = store.imagesDirectoryURL(for: document.id)
             let title = document.title
-            let paperColor = document.paperColor
-            let paperTemplate = document.paperTemplate
-            let orientation = document.pageOrientation
 
             try await Task.detached(priority: .userInitiated) {
                 try renderNotebookPDF(
                     title: title,
-                    paperColor: paperColor,
-                    paperTemplate: paperTemplate,
-                    orientation: orientation,
                     pageItems: pageItems,
                     imagesDirectoryURL: imagesDir,
                     outputURL: outputURL
@@ -89,31 +84,28 @@ enum PDFExporter {
 
     private static func renderNotebookPDF(
         title: String,
-        paperColor: PaperColor,
-        paperTemplate: PaperTemplate,
-        orientation: PageOrientation,
-        pageItems: [(drawingURL: URL, imagesMetadataURL: URL)],
+        pageItems: [(drawingURL: URL, imagesMetadataURL: URL, style: PaperTemplateStyle)],
         imagesDirectoryURL: URL,
         outputURL: URL
     ) throws {
-        let pageSize = orientation.pageSize
-        let pageBounds = CGRect(origin: .zero, size: pageSize)
+        let firstSize = pageItems.first?.style.pageSize ?? PageSizePreset.a4.size(for: .portrait)
         let format = makeRendererFormat(title: title)
-        let renderer = UIGraphicsPDFRenderer(bounds: pageBounds, format: format)
+        let renderer = UIGraphicsPDFRenderer(bounds: CGRect(origin: .zero, size: firstSize), format: format)
         let inkTraits = UITraitCollection(userInterfaceStyle: .light)
 
         try renderer.writePDF(to: outputURL) { context in
             for item in pageItems {
                 autoreleasepool {
+                    let style = item.style
+                    let pageSize = style.pageSize
+                    let pageBounds = CGRect(origin: .zero, size: pageSize)
                     context.beginPage(withBounds: pageBounds, pageInfo: [:])
 
-                    // 1. Vector paper background + template drawn directly into PDF CGContext
+                    // 1. Vector paper background + customizable template drawn directly into PDF CGContext
                     PaperTemplateRenderer.draw(
                         in: context.cgContext,
                         rect: pageBounds,
-                        pageSize: pageSize,
-                        color: paperColor,
-                        template: paperTemplate
+                        style: style
                     )
 
                     // 2. Placed & scanned page images (below PencilKit ink so annotations stay visible on top)
@@ -132,7 +124,7 @@ enum PDFExporter {
                         let drawing = LibraryStore.normalizedCanonicalDrawing(
                             rawDrawing,
                             forPageSize: pageSize,
-                            supersampleMultiplier: NiraCanvasScale.multiplier
+                            supersampleMultiplier: NiraCanvasScale.multiplier(for: pageSize)
                         )
                         var inkImage: UIImage?
                         inkTraits.performAsCurrent {
@@ -212,7 +204,7 @@ enum PDFExporter {
                         let drawing = LibraryStore.normalizedCanonicalDrawing(
                             rawDrawing,
                             forPageSize: canonicalSize,
-                            supersampleMultiplier: NiraCanvasScale.multiplier
+                            supersampleMultiplier: NiraCanvasScale.multiplier(for: canonicalSize)
                         )
                         let canonicalRect = CGRect(origin: .zero, size: canonicalSize)
                         var inkImage: UIImage?

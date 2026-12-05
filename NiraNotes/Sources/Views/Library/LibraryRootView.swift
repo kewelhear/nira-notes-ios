@@ -300,13 +300,11 @@ struct LibraryRootView: View {
                     initialFolderID: currentFolderID,
                     initialColor: appSettings.defaultPaperColor,
                     initialTemplate: appSettings.defaultPaperTemplate
-                ) { title, folderID, color, template, orientation in
+                ) { title, folderID, style in
                     let newDoc = store.createNotebook(
                         title: title,
                         folderID: folderID,
-                        paperColor: color,
-                        paperTemplate: template,
-                        orientation: orientation
+                        style: style
                     )
                     // Queue opening until sheet finishes dismissing to avoid iPadOS modal presentation deadlock
                     pendingDocumentToOpen = newDoc

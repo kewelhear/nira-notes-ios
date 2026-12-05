@@ -17,11 +17,43 @@ final class PaperTemplateUIView: UIView {
         }
     }
 
-    var pageSize: CGSize = PageOrientation.portrait.pageSize {
+    var pageSize: CGSize = PageSizePreset.a4.size(for: .portrait) {
         didSet {
             if oldValue != pageSize {
                 setNeedsDisplay()
             }
+        }
+    }
+
+    var templateSpacing: CGFloat = PaperTemplateStyle.defaultSpacing {
+        didSet {
+            if abs(oldValue - templateSpacing) > 0.1 {
+                setNeedsDisplay()
+            }
+        }
+    }
+
+    var lineOpacity: PaperLineOpacity = .medium {
+        didSet {
+            if oldValue != lineOpacity {
+                setNeedsDisplay()
+            }
+        }
+    }
+
+    func apply(style: PaperTemplateStyle) {
+        let changed = paperColor != style.paperColor
+            || paperTemplate != style.paperTemplate
+            || pageSize != style.pageSize
+            || abs(templateSpacing - style.clampedSpacing) > 0.1
+            || lineOpacity != style.lineOpacity
+        paperColor = style.paperColor
+        paperTemplate = style.paperTemplate
+        pageSize = style.pageSize
+        templateSpacing = style.clampedSpacing
+        lineOpacity = style.lineOpacity
+        if changed {
+            setNeedsDisplay()
         }
     }
 
@@ -58,7 +90,9 @@ final class PaperTemplateUIView: UIView {
             rect: bounds,
             pageSize: pageSize,
             color: paperColor,
-            template: paperTemplate
+            template: paperTemplate,
+            spacing: templateSpacing,
+            lineOpacity: lineOpacity
         )
     }
 }

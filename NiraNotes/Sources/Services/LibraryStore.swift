@@ -269,9 +269,7 @@ final class LibraryStore {
     func createNotebook(
         title: String,
         folderID: UUID?,
-        paperColor: PaperColor,
-        paperTemplate: PaperTemplate,
-        orientation: PageOrientation
+        style: PaperTemplateStyle
     ) -> NoteDocument {
         let trimmed = title.trimmingCharacters(in: .whitespacesAndNewlines)
         let finalTitle = trimmed.isEmpty ? "Adsız Defter" : trimmed
@@ -280,9 +278,12 @@ final class LibraryStore {
             title: finalTitle,
             kind: .notebook,
             folderID: folderID,
-            paperColor: paperColor,
-            paperTemplate: paperTemplate,
-            pageOrientation: orientation,
+            paperColor: style.paperColor,
+            paperTemplate: style.paperTemplate,
+            pageSizePreset: style.pageSizePreset,
+            pageOrientation: style.pageOrientation,
+            templateSpacing: style.clampedSpacing,
+            lineOpacity: style.lineOpacity,
             pages: [NotebookPage()]
         )
 
@@ -299,6 +300,26 @@ final class LibraryStore {
         itemOrder.insert(LibraryGridItem.documentKey(doc.id), at: 0)
         saveIndex()
         return doc
+    }
+
+    @discardableResult
+    func createNotebook(
+        title: String,
+        folderID: UUID?,
+        paperColor: PaperColor,
+        paperTemplate: PaperTemplate,
+        orientation: PageOrientation
+    ) -> NoteDocument {
+        createNotebook(
+            title: title,
+            folderID: folderID,
+            style: PaperTemplateStyle(
+                paperColor: paperColor,
+                paperTemplate: paperTemplate,
+                pageSizePreset: .a4,
+                pageOrientation: orientation
+            )
+        )
     }
 
     @discardableResult
@@ -461,13 +482,28 @@ final class LibraryStore {
     // MARK: - Notebook Pages
 
     @discardableResult
-    func addPage(to documentID: UUID, after index: Int? = nil) -> NotebookPage? {
+    func addPage(
+        to documentID: UUID,
+        after index: Int? = nil,
+        customStyle: PaperTemplateStyle? = nil
+    ) -> NotebookPage? {
         guard let docIndex = documents.firstIndex(where: { $0.id == documentID }),
               documents[docIndex].kind == .notebook else {
             return nil
         }
 
-        let newPage = NotebookPage()
+        let inheritedStyle: PaperTemplateStyle?
+        if let customStyle {
+            inheritedStyle = customStyle
+        } else if let insertAfter = index,
+                  insertAfter >= 0,
+                  insertAfter < documents[docIndex].pages.count {
+            inheritedStyle = documents[docIndex].pages[insertAfter].customStyle
+        } else {
+            inheritedStyle = documents[docIndex].pages.last?.customStyle
+        }
+
+        let newPage = NotebookPage(customStyle: inheritedStyle)
         if let insertAfter = index, insertAfter >= 0, insertAfter < documents[docIndex].pages.count {
             documents[docIndex].pages.insert(newPage, at: insertAfter + 1)
         } else {
@@ -526,7 +562,43 @@ final class LibraryStore {
         }
     }
 
-    /// Duplicates a notebook page along with its PencilKit drawing and placed image attachments.
+    /// Applies a full `PaperTemplateStyle` (page size, orientation, template, spacing, opacity, color)
+    /// either to a single page (`customStyle`) or across the entire notebook.
+    func applyPaperStyle(
+        _ style: PaperTemplateStyle,
+        to documentID: UUID,
+        pageID: UUID?,
+        scope: TemplateApplyScope
+    ) {
+        guard let docIndex = documents.firstIndex(where: { $0.id == documentID }),
+              documents[docIndex].kind == .notebook else {
+            return
+        }
+
+        switch scope {
+        case .currentPageOnly:
+            if let pageID,
+               let pageIndex = documents[docIndex].pages.firstIndex(where: { $0.id == pageID }) {
+                documents[docIndex].pages[pageIndex].customStyle = style
+            }
+
+        case .entireNotebook:
+            documents[docIndex].paperColor = style.paperColor
+            documents[docIndex].paperTemplate = style.paperTemplate
+            documents[docIndex].pageSizePreset = style.pageSizePreset
+            documents[docIndex].pageOrientation = style.pageOrientation
+            documents[docIndex].templateSpacing = style.clampedSpacing
+            documents[docIndex].lineOpacity = style.lineOpacity
+            for idx in documents[docIndex].pages.indices {
+                documents[docIndex].pages[idx].customStyle = nil
+            }
+        }
+
+        documents[docIndex].updatedAt = Date()
+        saveIndex()
+    }
+
+    /// Duplicates a notebook page along with its custom style, PencilKit drawing, and placed image attachments.
     @discardableResult
     func duplicatePage(pageID: UUID, in documentID: UUID) -> NotebookPage? {
         guard let docIndex = documents.firstIndex(where: { $0.id == documentID }),
@@ -535,7 +607,8 @@ final class LibraryStore {
             return nil
         }
 
-        let duplicatedPage = NotebookPage()
+        let sourceStyle = documents[docIndex].pages[sourceIndex].customStyle
+        let duplicatedPage = NotebookPage(customStyle: sourceStyle)
         documents[docIndex].pages.insert(duplicatedPage, at: sourceIndex + 1)
 
         // Copy drawing file if it exists

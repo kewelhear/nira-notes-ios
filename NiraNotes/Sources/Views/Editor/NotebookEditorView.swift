@@ -4,11 +4,13 @@ import UIKit
 
 private enum NotebookModalSheet: Identifiable {
     case pageNavigator
+    case templateCustomizer
     case sharePDF(ExportedPDFItem)
 
     var id: String {
         switch self {
         case .pageNavigator: return "pageNavigator"
+        case .templateCustomizer: return "templateCustomizer"
         case .sharePDF(let item): return "sharePDF-\(item.id.uuidString)"
         }
     }
@@ -109,14 +111,13 @@ struct NotebookEditorView: View {
                 }
 
                 ZStack(alignment: .top) {
-                    // Single native UIKit UIScrollView continuous vertical stack (0.75x–4.0x smooth zoom)
+                    // Single native UIKit UIScrollView continuous vertical stack (supports mixed page sizes & custom templates)
                     NotebookCanvasView(
                         documentID: doc.id,
-                        pageIDs: doc.pages.map(\.id),
+                        pages: doc.pages.map {
+                            NotebookPageRenderConfig(id: $0.id, style: doc.effectiveStyle(for: $0))
+                        },
                         initialPageIndex: doc.lastViewedPageIndex,
-                        paperColor: doc.paperColor,
-                        paperTemplate: doc.paperTemplate,
-                        orientation: doc.pageOrientation,
                         pencilOnlyMode: store.pencilOnlyMode,
                         paneSlot: paneSlot,
                         toolPickerManager: toolPickerManager,
@@ -130,6 +131,7 @@ struct NotebookEditorView: View {
 
                     if let targetPageID = inPlaceTranslationPageID,
                        let translationData = inPlaceTranslationData {
+                        let targetStyle = doc.effectiveStyle(forPageID: targetPageID)
                         InPlaceTranslationControlBar(
                             positionedPage: translationData,
                             aiSettings: aiSettings,
@@ -138,8 +140,8 @@ struct NotebookEditorView: View {
                                 canvasController.setInPlaceTranslation(
                                     pageID: targetPageID,
                                     blocks: blocks,
-                                    backgroundColor: doc.paperColor.uiColor,
-                                    textColor: doc.paperColor.isDark ? .white : .black,
+                                    backgroundColor: targetStyle.paperColor.uiColor,
+                                    textColor: targetStyle.paperColor.isDark ? .white : .black,
                                     visible: showInPlaceTranslation
                                 )
                             },
@@ -213,6 +215,20 @@ struct NotebookEditorView: View {
                         deletePage(page, in: doc)
                     }
                 )
+            case .templateCustomizer:
+                PaperTemplateCustomizerSheet(
+                    initialStyle: doc.effectiveStyle(for: currentPage),
+                    pageNumber: safeIndex + 1,
+                    totalPages: doc.pages.count
+                ) { updatedStyle, scope in
+                    canvasController.saveNow()
+                    store.applyPaperStyle(
+                        updatedStyle,
+                        to: doc.id,
+                        pageID: currentPage.id,
+                        scope: scope
+                    )
+                }
             case .sharePDF(let item):
                 ActivityShareSheet(items: [item.url])
                     .ignoresSafeArea()
@@ -526,35 +542,12 @@ struct NotebookEditorView: View {
 
             Divider()
 
-            // 3. Quick Page Actions
-            Menu {
-                ForEach(PaperTemplate.allCases) { template in
-                    Button {
-                        store.updateNotebookPaper(documentID: doc.id, template: template)
-                    } label: {
-                        Label(
-                            template.displayName,
-                            systemImage: doc.paperTemplate == template ? "checkmark" : template.systemImage
-                        )
-                    }
-                }
+            // 3. Page Size, Template, Spacing & Color Customizer
+            Button {
+                canvasController.saveNow()
+                activeSheet = .templateCustomizer
             } label: {
-                Label("Sayfa Şablonunu Değiştir", systemImage: "square.grid.3x3")
-            }
-
-            Menu {
-                ForEach(PaperColor.allCases) { color in
-                    Button {
-                        store.updateNotebookPaper(documentID: doc.id, color: color)
-                    } label: {
-                        Label(
-                            color.displayName,
-                            systemImage: doc.paperColor == color ? "checkmark.circle.fill" : "circle.fill"
-                        )
-                    }
-                }
-            } label: {
-                Label("Kağıt Rengini Değiştir", systemImage: "paintpalette")
+                Label("Sayfa Şablonunu ve Boyutunu Değiştir...", systemImage: "square.grid.3x3")
             }
 
             Button {

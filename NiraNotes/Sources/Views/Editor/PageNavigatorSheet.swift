@@ -33,7 +33,7 @@ struct PageNavigatorSheet: View {
                         }
                         .foregroundStyle(Color.accentColor)
                         .frame(maxWidth: .infinity)
-                        .aspectRatio(document.pageOrientation.aspectRatio, contentMode: .fit)
+                        .aspectRatio(document.defaultPaperStyle.aspectRatio, contentMode: .fit)
                         .background(
                             RoundedRectangle(cornerRadius: 12, style: .continuous)
                                 .strokeBorder(
@@ -73,20 +73,19 @@ struct PageNavigatorSheet: View {
     @ViewBuilder
     private func pageTile(page: NotebookPage, index: Int) -> some View {
         let isSelected = index == currentPageIndex
+        let style = document.effectiveStyle(for: page)
         let drawing = store.loadNotebookDrawing(documentID: document.id, pageID: page.id)
 
         VStack(spacing: 8) {
             ZStack {
                 PaperPreviewView(
-                    paperColor: document.paperColor,
-                    paperTemplate: document.paperTemplate,
-                    orientation: document.pageOrientation,
+                    style: style,
                     cornerRadius: 10
                 )
 
                 if !drawing.strokes.isEmpty {
                     Image(uiImage: drawing.image(
-                        from: CGRect(origin: .zero, size: document.pageOrientation.pageSize),
+                        from: CGRect(origin: .zero, size: style.pageSize),
                         scale: 0.4
                     ))
                     .resizable()

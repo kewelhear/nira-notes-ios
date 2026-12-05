@@ -362,9 +362,8 @@ final class PDFPageSlotView: UIView, PKCanvasViewDelegate {
             translationOverlayView.frame = rect
         }
 
-        // 2.5x supersampled PKCanvasView: bounds = pageSize * 2.5, scaled down by 1/2.5 via transform
-        // so PencilKit Metal rasterizes razor-sharp Retina ink even at 2.5x–4x scroll zoom.
-        let m = NiraCanvasScale.multiplier
+        // Dynamic supersampled PKCanvasView: up to 2.5x, capped at max 4096 pt edge for huge PDF pages
+        let m = NiraCanvasScale.multiplier(for: rect.size)
         let hiResSize = CGSize(width: (rect.width * m).rounded(), height: (rect.height * m).rounded())
         let hiResBounds = CGRect(origin: .zero, size: hiResSize)
         let targetTransform = CGAffineTransform(scaleX: 1.0 / m, y: 1.0 / m)
@@ -395,7 +394,7 @@ final class PDFPageSlotView: UIView, PKCanvasViewDelegate {
 
     func applyZoomCrispness(scale: CGFloat) {
         guard !isActivelyDrawing else { return }
-        // CATiledLayer on pdfPageView and 2.5x supersampled PKCanvasView stay natively crisp;
+        // CATiledLayer on pdfPageView and supersampled PKCanvasView stay natively crisp;
         // only update translation overlay labels.
         translationOverlayView.applyZoomScale(scale)
     }
@@ -432,6 +431,7 @@ final class PDFPageSlotView: UIView, PKCanvasViewDelegate {
         hasUnsavedChanges = false
         pageLoadGeneration += 1
         let expectedGeneration = pageLoadGeneration
+        let targetMultiplier = NiraCanvasScale.multiplier(for: canvasSize)
 
         isLoadingDrawing = true
         pdfPageView.setPage(pdfPage, document: document, canvasSize: canvasSize)
@@ -459,7 +459,7 @@ final class PDFPageSlotView: UIView, PKCanvasViewDelegate {
                 return LibraryStore.toSupersampledDrawing(
                     raw,
                     pageSize: canvasSize,
-                    multiplier: NiraCanvasScale.multiplier
+                    multiplier: targetMultiplier
                 )
             }.value
 
@@ -910,6 +910,7 @@ final class NiraPDFScrollContainerView: UIView, UIScrollViewDelegate {
                     applyTranslationOverlay(to: existing)
                 }
             } else {
+                let pageScale = NiraCanvasScale.multiplier(for: pageSizes[idx])
                 let slot = PDFPageSlotView(frame: pageFrames[idx])
                 slot.documentID = documentID
                 slot.store = store
@@ -922,7 +923,7 @@ final class NiraPDFScrollContainerView: UIView, UIScrollViewDelegate {
                         drawing,
                         documentID: documentID,
                         pageIndex: pageIdx,
-                        canvasScale: NiraCanvasScale.multiplier
+                        canvasScale: pageScale
                     )
                 }
                 slot.onUndoStateChanged = { [weak self] in
@@ -935,7 +936,7 @@ final class NiraPDFScrollContainerView: UIView, UIScrollViewDelegate {
                 pagesContentView.addSubview(slot)
                 mountedSlots[idx] = slot
 
-                toolPickerManager?.registerCanvas(slot.canvasView, widthScale: NiraCanvasScale.multiplier)
+                toolPickerManager?.registerCanvas(slot.canvasView, widthScale: pageScale)
                 slot.loadPage(
                     pageIndex: idx,
                     pdfPage: pdfPage,

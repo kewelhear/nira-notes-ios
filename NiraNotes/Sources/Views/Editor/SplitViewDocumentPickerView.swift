@@ -164,13 +164,11 @@ struct SplitViewDocumentPickerView: View {
             NewNotebookSheet(
                 folders: store.folders,
                 initialFolderID: selectedFolderID
-            ) { title, folderID, color, template, orientation in
+            ) { title, folderID, style in
                 let created = store.createNotebook(
                     title: title,
                     folderID: folderID,
-                    paperColor: color,
-                    paperTemplate: template,
-                    orientation: orientation
+                    style: style
                 )
                 pendingCreatedDocument = created
             }

@@ -178,9 +178,7 @@ struct DocumentCardView: View {
             ZStack {
                 Color(uiColor: .tertiarySystemGroupedBackground)
                 PaperPreviewView(
-                    paperColor: document.paperColor,
-                    paperTemplate: document.paperTemplate,
-                    orientation: document.pageOrientation,
+                    style: document.defaultPaperStyle,
                     cornerRadius: 8
                 )
                 .padding(14)

@@ -16,9 +16,8 @@ enum PageSnapshotRenderer {
         let drawingURL = store.notebookDrawingURL(documentID: document.id, pageID: pageID)
         let imagesMetadataURL = store.notebookImagesMetadataURL(documentID: document.id, pageID: pageID)
         let imagesDirectoryURL = store.imagesDirectoryURL(for: document.id)
-        let pageSize = document.pageOrientation.pageSize
-        let paperColor = document.paperColor
-        let paperTemplate = document.paperTemplate
+        let style = document.effectiveStyle(forPageID: pageID)
+        let pageSize = style.pageSize
 
         return await Task.detached(priority: .userInitiated) {
             let pageRect = CGRect(origin: .zero, size: pageSize)
@@ -33,9 +32,7 @@ enum PageSnapshotRenderer {
                 PaperTemplateRenderer.draw(
                     in: context.cgContext,
                     rect: pageRect,
-                    pageSize: pageSize,
-                    color: paperColor,
-                    template: paperTemplate
+                    style: style
                 )
 
                 PageImageRenderer.drawAttachments(
@@ -52,7 +49,7 @@ enum PageSnapshotRenderer {
                     let drawing = LibraryStore.normalizedCanonicalDrawing(
                         rawDrawing,
                         forPageSize: pageSize,
-                        supersampleMultiplier: NiraCanvasScale.multiplier
+                        supersampleMultiplier: NiraCanvasScale.multiplier(for: pageSize)
                     )
                     var inkImage: UIImage?
                     inkTraits.performAsCurrent {
@@ -128,7 +125,7 @@ enum PageSnapshotRenderer {
                     let drawing = LibraryStore.normalizedCanonicalDrawing(
                         rawDrawing,
                         forPageSize: canonicalSize,
-                        supersampleMultiplier: NiraCanvasScale.multiplier
+                        supersampleMultiplier: NiraCanvasScale.multiplier(for: canonicalSize)
                     )
                     let canonicalRect = CGRect(origin: .zero, size: canonicalSize)
                     var inkImage: UIImage?
