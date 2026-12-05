@@ -312,13 +312,40 @@ final class PDFPageSlotView: UIView, PKCanvasViewDelegate {
         shapeSnapCoordinator.attach(to: canvasView, toolPickerManager: toolPickerManager)
         laserOverlayController.attach(to: canvasView)
 
+        disableInternalScrollAndZoomGestures()
         syncChildFrames()
+    }
+
+    override func didMoveToWindow() {
+        super.didMoveToWindow()
+        disableInternalScrollAndZoomGestures()
     }
 
     override func layoutSubviews() {
         super.layoutSubviews()
         layer.shadowPath = UIBezierPath(rect: bounds).cgPath
         syncChildFrames()
+    }
+
+    private func disableInternalScrollAndZoomGestures() {
+        canvasView.isScrollEnabled = false
+        canvasView.panGestureRecognizer.isEnabled = false
+        canvasView.pinchGestureRecognizer?.isEnabled = false
+        for recognizer in canvasView.gestureRecognizers ?? [] where recognizer !== canvasView.drawingGestureRecognizer {
+            if recognizer is UIPinchGestureRecognizer || recognizer is UIPanGestureRecognizer {
+                recognizer.isEnabled = false
+            }
+        }
+    }
+
+    /// Cancels an accidental 1-finger ink touch in `.anyInput` mode when the user begins a 2-finger pinch/pan.
+    func cancelInFlightFingerStroke() {
+        guard canvasView.drawingPolicy == .anyInput else { return }
+        let drawingGesture = canvasView.drawingGestureRecognizer
+        if drawingGesture.isEnabled {
+            drawingGesture.isEnabled = false
+            drawingGesture.isEnabled = true
+        }
     }
 
     private func syncChildFrames() {
@@ -601,13 +628,12 @@ final class NiraPDFScrollContainerView: UIView, UIScrollViewDelegate {
         scrollView.alwaysBounceHorizontal = false
         scrollView.decelerationRate = .normal
         scrollView.delaysContentTouches = false
-        scrollView.canCancelContentTouches = false
+        scrollView.canCancelContentTouches = true
         scrollView.contentInsetAdjustmentBehavior = .never
         scrollView.showsVerticalScrollIndicator = true
         scrollView.showsHorizontalScrollIndicator = true
-        // Restrict scroll pan & pinch to finger touches so Apple Pencil strokes never conflict
-        scrollView.panGestureRecognizer.allowedTouchTypes = [NSNumber(value: UITouch.TouchType.direct.rawValue)]
-        scrollView.pinchGestureRecognizer?.allowedTouchTypes = [NSNumber(value: UITouch.TouchType.direct.rawValue)]
+        // Re-apply after setting zoom limits so lazily-created pinchGestureRecognizer also excludes Apple Pencil
+        scrollView.configureTouchIsolation()
 
         addSubview(scrollView)
         NSLayoutConstraint.activate([
@@ -1060,6 +1086,22 @@ final class NiraPDFScrollContainerView: UIView, UIScrollViewDelegate {
 
     func viewForZooming(in scrollView: UIScrollView) -> UIView? {
         pagesContentView
+    }
+
+    func scrollViewWillBeginZooming(_ scrollView: UIScrollView, with view: UIView?) {
+        if !pencilOnlyMode {
+            for slot in mountedSlots.values {
+                slot.cancelInFlightFingerStroke()
+            }
+        }
+    }
+
+    func scrollViewWillBeginDragging(_ scrollView: UIScrollView) {
+        if !pencilOnlyMode {
+            for slot in mountedSlots.values {
+                slot.cancelInFlightFingerStroke()
+            }
+        }
     }
 
     func scrollViewDidScroll(_ scrollView: UIScrollView) {

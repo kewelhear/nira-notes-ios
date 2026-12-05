@@ -4,7 +4,8 @@ import SwiftUI
 import UIKit
 
 /// Custom `UIScrollView` shared by Notebook and PDF editors that completely isolates Apple Pencil
-/// strokes from scroll/pan/pinch gesture contention so handwriting never jitters.
+/// strokes from scroll/pan/pinch contention while allowing smooth 1-finger scroll (Pencil-Only mode)
+/// and 2-finger pinch-to-zoom / pan directly over any `PKCanvasView` page.
 final class NiraDocumentScrollView: UIScrollView, UIGestureRecognizerDelegate {
     override init(frame: CGRect) {
         super.init(frame: frame)
@@ -16,15 +17,22 @@ final class NiraDocumentScrollView: UIScrollView, UIGestureRecognizerDelegate {
         configureTouchIsolation()
     }
 
-    private func configureTouchIsolation() {
+    override func didMoveToWindow() {
+        super.didMoveToWindow()
+        configureTouchIsolation()
+    }
+
+    func configureTouchIsolation() {
         delaysContentTouches = false
-        canCancelContentTouches = false
+        canCancelContentTouches = true
         panGestureRecognizer.allowedTouchTypes = [NSNumber(value: UITouch.TouchType.direct.rawValue)]
         pinchGestureRecognizer?.allowedTouchTypes = [NSNumber(value: UITouch.TouchType.direct.rawValue)]
     }
 
     override func touchesShouldCancel(in view: UIView) -> Bool {
-        false
+        // Allow finger pan & 2-finger pinch-to-zoom to cancel content touches inside pages;
+        // Apple Pencil touches never reach pan/pinch due to allowedTouchTypes and shouldReceive.
+        return true
     }
 
     func gestureRecognizer(_ gestureRecognizer: UIGestureRecognizer, shouldReceive touch: UITouch) -> Bool {
@@ -33,6 +41,22 @@ final class NiraDocumentScrollView: UIScrollView, UIGestureRecognizerDelegate {
             return false
         }
         return true
+    }
+
+    func gestureRecognizer(
+        _ gestureRecognizer: UIGestureRecognizer,
+        shouldRecognizeSimultaneouslyWith otherGestureRecognizer: UIGestureRecognizer
+    ) -> Bool {
+        if gestureRecognizer === pinchGestureRecognizer || gestureRecognizer === panGestureRecognizer {
+            // Never collide with an Apple Pencil-only drawing gesture recognizer
+            if let canvas = otherGestureRecognizer.view as? PKCanvasView,
+               otherGestureRecognizer === canvas.drawingGestureRecognizer,
+               canvas.drawingPolicy == .pencilOnly {
+                return false
+            }
+            return true
+        }
+        return false
     }
 }
 
@@ -285,12 +309,39 @@ final class NotebookPageSlotView: UIView, PKCanvasViewDelegate {
         shapeSnapCoordinator.attach(to: canvasView, toolPickerManager: toolPickerManager)
         laserOverlayController.attach(to: canvasView)
 
+        disableInternalScrollAndZoomGestures()
         syncChildFrames()
+    }
+
+    override func didMoveToWindow() {
+        super.didMoveToWindow()
+        disableInternalScrollAndZoomGestures()
     }
 
     override func layoutSubviews() {
         super.layoutSubviews()
         syncChildFrames()
+    }
+
+    private func disableInternalScrollAndZoomGestures() {
+        canvasView.isScrollEnabled = false
+        canvasView.panGestureRecognizer.isEnabled = false
+        canvasView.pinchGestureRecognizer?.isEnabled = false
+        for recognizer in canvasView.gestureRecognizers ?? [] where recognizer !== canvasView.drawingGestureRecognizer {
+            if recognizer is UIPinchGestureRecognizer || recognizer is UIPanGestureRecognizer {
+                recognizer.isEnabled = false
+            }
+        }
+    }
+
+    /// Cancels an accidental 1-finger ink touch in `.anyInput` mode when the user begins a 2-finger pinch/pan.
+    func cancelInFlightFingerStroke() {
+        guard canvasView.drawingPolicy == .anyInput else { return }
+        let drawingGesture = canvasView.drawingGestureRecognizer
+        if drawingGesture.isEnabled {
+            drawingGesture.isEnabled = false
+            drawingGesture.isEnabled = true
+        }
     }
 
     private func syncChildFrames() {
@@ -581,13 +632,12 @@ final class NiraNotebookScrollContainerView: UIView, UIScrollViewDelegate {
         scrollView.alwaysBounceHorizontal = false
         scrollView.decelerationRate = .normal
         scrollView.delaysContentTouches = false
-        scrollView.canCancelContentTouches = false
+        scrollView.canCancelContentTouches = true
         scrollView.contentInsetAdjustmentBehavior = .never
         scrollView.showsVerticalScrollIndicator = true
         scrollView.showsHorizontalScrollIndicator = true
-        // Restrict scroll pan & pinch to finger touches only so Apple Pencil never conflicts with scrolling
-        scrollView.panGestureRecognizer.allowedTouchTypes = [NSNumber(value: UITouch.TouchType.direct.rawValue)]
-        scrollView.pinchGestureRecognizer?.allowedTouchTypes = [NSNumber(value: UITouch.TouchType.direct.rawValue)]
+        // Re-apply after setting zoom limits so lazily-created pinchGestureRecognizer also excludes Apple Pencil
+        scrollView.configureTouchIsolation()
 
         addSubview(scrollView)
         NSLayoutConstraint.activate([
@@ -1109,6 +1159,22 @@ final class NiraNotebookScrollContainerView: UIView, UIScrollViewDelegate {
 
     func viewForZooming(in scrollView: UIScrollView) -> UIView? {
         pagesContentView
+    }
+
+    func scrollViewWillBeginZooming(_ scrollView: UIScrollView, with view: UIView?) {
+        if !pencilOnlyMode {
+            for slot in mountedSlots.values {
+                slot.cancelInFlightFingerStroke()
+            }
+        }
+    }
+
+    func scrollViewWillBeginDragging(_ scrollView: UIScrollView) {
+        if !pencilOnlyMode {
+            for slot in mountedSlots.values {
+                slot.cancelInFlightFingerStroke()
+            }
+        }
     }
 
     func scrollViewDidScroll(_ scrollView: UIScrollView) {
