@@ -1,61 +1,18 @@
 import UIKit
 
+/// Vector-tiled stationery background (`CATiledLayer`) that renders lines, squares, dots,
+/// millimeter engineering grids, and Cornell dividers edge-to-edge across the full page bounds
+/// on any size (A4, A3, A5, B5, US Letter, 16:9, Portrait & Landscape) at any zoom scale (0.3x–4.0x)
+/// without hitting single-bitmap GPU texture limits or clipping mid-page.
 final class PaperTemplateUIView: UIView {
-    var paperColor: PaperColor = .white {
-        didSet {
-            if oldValue != paperColor {
-                setNeedsDisplay()
-            }
-        }
+    override class var layerClass: AnyClass {
+        CATiledLayer.self
     }
 
-    var paperTemplate: PaperTemplate = .lined {
-        didSet {
-            if oldValue != paperTemplate {
-                setNeedsDisplay()
-            }
-        }
-    }
-
-    var pageSize: CGSize = PageSizePreset.a4.size(for: .portrait) {
-        didSet {
-            if oldValue != pageSize {
-                setNeedsDisplay()
-            }
-        }
-    }
-
-    var templateSpacing: CGFloat = PaperTemplateStyle.defaultSpacing {
-        didSet {
-            if abs(oldValue - templateSpacing) > 0.1 {
-                setNeedsDisplay()
-            }
-        }
-    }
-
-    var lineOpacity: PaperLineOpacity = .medium {
-        didSet {
-            if oldValue != lineOpacity {
-                setNeedsDisplay()
-            }
-        }
-    }
-
-    func apply(style: PaperTemplateStyle) {
-        let changed = paperColor != style.paperColor
-            || paperTemplate != style.paperTemplate
-            || pageSize != style.pageSize
-            || abs(templateSpacing - style.clampedSpacing) > 0.1
-            || lineOpacity != style.lineOpacity
-        paperColor = style.paperColor
-        paperTemplate = style.paperTemplate
-        pageSize = style.pageSize
-        templateSpacing = style.clampedSpacing
-        lineOpacity = style.lineOpacity
-        if changed {
-            setNeedsDisplay()
-        }
-    }
+    private let stateLock = NSLock()
+    private var renderStyle: PaperTemplateStyle = PaperTemplateStyle()
+    private var renderBoundsSize: CGSize = PageSizePreset.a4.size(for: .portrait)
+    private var lastAppliedBoundsSize: CGSize = .zero
 
     override init(frame: CGRect) {
         super.init(frame: frame)
@@ -69,30 +26,67 @@ final class PaperTemplateUIView: UIView {
 
     private func configure() {
         isUserInteractionEnabled = false
-        contentMode = .redraw
-        backgroundColor = .clear
-        layer.shadowColor = UIColor.black.cgColor
-        layer.shadowOpacity = 0.14
-        layer.shadowRadius = 10
-        layer.shadowOffset = CGSize(width: 0, height: 3)
-        layer.masksToBounds = false
+        isOpaque = true
+        clipsToBounds = true
+        backgroundColor = renderStyle.paperColor.uiColor
+
+        if let tiledLayer = layer as? CATiledLayer {
+            tiledLayer.levelsOfDetail = 4
+            tiledLayer.levelsOfDetailBias = 4
+            tiledLayer.tileSize = CGSize(width: 512, height: 512)
+        }
+    }
+
+    func apply(style: PaperTemplateStyle) {
+        stateLock.lock()
+        let changed = (renderStyle != style)
+        renderStyle = style
+        if renderBoundsSize.width <= 1 || renderBoundsSize.height <= 1 {
+            renderBoundsSize = style.pageSize
+        }
+        stateLock.unlock()
+
+        backgroundColor = style.paperColor.uiColor
+        if changed {
+            layer.contents = nil
+            layer.setNeedsDisplay()
+        }
     }
 
     override func layoutSubviews() {
         super.layoutSubviews()
-        layer.shadowPath = UIBezierPath(rect: bounds).cgPath
+        guard bounds.width > 1, bounds.height > 1 else { return }
+        if abs(lastAppliedBoundsSize.width - bounds.width) > 0.5
+            || abs(lastAppliedBoundsSize.height - bounds.height) > 0.5 {
+            lastAppliedBoundsSize = bounds.size
+            stateLock.lock()
+            renderBoundsSize = bounds.size
+            stateLock.unlock()
+            layer.contents = nil
+            layer.setNeedsDisplay()
+        }
     }
 
-    override func draw(_ rect: CGRect) {
-        guard let context = UIGraphicsGetCurrentContext() else { return }
+    // Empty override ensures CoreAnimation invokes `draw(_:in:)` on CATiledLayer
+    override func draw(_ rect: CGRect) {}
+
+    override func draw(_ layer: CALayer, in ctx: CGContext) {
+        stateLock.lock()
+        let style = renderStyle
+        let boundsSize = (renderBoundsSize.width > 1 && renderBoundsSize.height > 1)
+            ? renderBoundsSize
+            : style.pageSize
+        stateLock.unlock()
+
+        let pageRect = CGRect(origin: .zero, size: boundsSize)
         PaperTemplateRenderer.draw(
-            in: context,
-            rect: bounds,
-            pageSize: pageSize,
-            color: paperColor,
-            template: paperTemplate,
-            spacing: templateSpacing,
-            lineOpacity: lineOpacity
+            in: ctx,
+            rect: pageRect,
+            pageSize: boundsSize,
+            color: style.paperColor,
+            template: style.paperTemplate,
+            spacing: style.clampedSpacing,
+            lineOpacity: style.lineOpacity
         )
     }
 }

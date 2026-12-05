@@ -281,6 +281,10 @@ final class NotebookPageSlotView: UIView, PKCanvasViewDelegate {
     private func setupViews() {
         backgroundColor = .clear
         clipsToBounds = false
+        layer.shadowColor = UIColor.black.cgColor
+        layer.shadowOpacity = 0.14
+        layer.shadowRadius = 8
+        layer.shadowOffset = CGSize(width: 0, height: 3)
 
         paperView.apply(style: paperStyle)
         addSubview(paperView)
@@ -339,6 +343,7 @@ final class NotebookPageSlotView: UIView, PKCanvasViewDelegate {
 
     override func layoutSubviews() {
         super.layoutSubviews()
+        layer.shadowPath = UIBezierPath(rect: bounds).cgPath
         syncChildFrames()
     }
 
@@ -410,14 +415,8 @@ final class NotebookPageSlotView: UIView, PKCanvasViewDelegate {
 
     func applyZoomCrispness(scale: CGFloat) {
         guard !isActivelyDrawing else { return }
-        // PKCanvasView is natively supersampled; only update paper template vector draw & translation text.
-        let screenScale = window?.screen.scale ?? UIScreen.main.scale
-        let targetScale = min(max(scale * screenScale, screenScale), 6.0)
-        if abs(paperView.contentScaleFactor - targetScale) > 0.08 {
-            paperView.contentScaleFactor = targetScale
-            paperView.layer.contentsScale = targetScale
-            paperView.setNeedsDisplay()
-        }
+        // Both CATiledLayer paperView and supersampled PKCanvasView stay natively crisp at every zoom level;
+        // only update translation overlay labels.
         translationOverlayView.applyZoomScale(scale)
     }
 
