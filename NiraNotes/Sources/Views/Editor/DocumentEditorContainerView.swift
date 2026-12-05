@@ -9,6 +9,7 @@ private enum EditorModalSheet: Identifiable {
     case settings
     case photoLibrary
     case documentScanner
+    case localBridge
 
     var id: String {
         switch self {
@@ -16,6 +17,7 @@ private enum EditorModalSheet: Identifiable {
         case .settings: return "settings"
         case .photoLibrary: return "photoLibrary"
         case .documentScanner: return "documentScanner"
+        case .localBridge: return "localBridge"
         }
     }
 }
@@ -57,6 +59,7 @@ struct DocumentEditorContainerView: View {
     @State private var activeModalSheet: EditorModalSheet?
     @State private var showImageFileImporter: Bool = false
     @State private var toolPickerManager = WorkspaceToolPickerManager()
+    @State private var bridgeServer = LocalBridgeServer.shared
 
     // Right-Side Drawers: Gemini AI & University Portal Mini Browser
     @State private var isGeminiDrawerOpen: Bool = false
@@ -278,6 +281,16 @@ struct DocumentEditorContainerView: View {
                     }
                 )
                 .ignoresSafeArea()
+
+            case .localBridge:
+                LocalBridgeSheetView(
+                    bridgeServer: bridgeServer,
+                    activeTargetLabel: activePaneContext?.pageLabel,
+                    onDismiss: {
+                        activeModalSheet = nil
+                    }
+                )
+                .presentationDetents([.medium, .large])
             }
         }
         .fileImporter(
@@ -302,6 +315,10 @@ struct DocumentEditorContainerView: View {
             toolPickerManager.onRequestInsertMedia = { source in
                 handleInsertMediaRequest(source)
             }
+            bridgeServer.onImageReceived = { image in
+                toolPickerManager.insertImagesIntoActivePane([image])
+            }
+            syncLocalBridgeDocumentStatus()
         }
         .onChange(of: appSettings.pencilDoubleTapAction) { _, _ in
             syncToolSettings()
@@ -309,15 +326,42 @@ struct DocumentEditorContainerView: View {
         .onChange(of: appSettings.drawAndHoldEnabled) { _, _ in
             syncToolSettings()
         }
+        .onChange(of: toolPickerManager.activePane) { _, _ in
+            syncLocalBridgeDocumentStatus()
+        }
+        .onChange(of: isSplitViewActive) { _, _ in
+            syncLocalBridgeDocumentStatus()
+        }
         .onDisappear {
             toolPickerManager.onRequestInsertMedia = nil
             toolPickerManager.hideAll()
+            bridgeServer.onImageReceived = nil
+            bridgeServer.clearActiveDocument()
         }
     }
 
     private func syncToolSettings() {
         toolPickerManager.pencilDoubleTapAction = appSettings.pencilDoubleTapAction
         toolPickerManager.drawAndHoldEnabled = appSettings.drawAndHoldEnabled
+    }
+
+    private func syncLocalBridgeDocumentStatus() {
+        if let context = paneContextRegistry.activeContext(
+            isSplitView: isSplitViewActive,
+            activePane: toolPickerManager.activePane
+        ) {
+            bridgeServer.updateActiveDocument(
+                title: context.documentTitle,
+                pageNumber: context.pageNumber,
+                totalPages: context.totalPages
+            )
+        } else if let primaryDoc = store.document(for: primaryDocumentID) {
+            bridgeServer.updateActiveDocument(
+                title: primaryDoc.title,
+                pageNumber: primaryDoc.lastViewedPageIndex + 1,
+                totalPages: max(primaryDoc.pages.count, 1)
+            )
+        }
     }
 
     // MARK: - Split Workspace Layout
@@ -581,17 +625,22 @@ struct DocumentEditorContainerView: View {
                     isSplitMode: isSplitMode,
                     isGeminiDrawerOpen: isGeminiDrawerOpen,
                     isPortalBrowserOpen: isPortalBrowserOpen,
+                    isLocalBridgeRunning: bridgeServer.isRunning,
                     isRegionTranslateActive: regionTranslatePane == slot,
                     toolPickerManager: toolPickerManager,
                     onClose: onClose,
                     onToggleSplitView: toggleSplitView,
                     onToggleGeminiDrawer: toggleGeminiDrawer,
                     onTogglePortalBrowser: togglePortalBrowser,
+                    onOpenLocalBridge: {
+                        activeModalSheet = .localBridge
+                    },
                     onStartRegionTranslate: {
                         startRegionTranslation(in: slot)
                     },
                     onRegisterPaneContext: { registeredSlot, context in
                         paneContextRegistry.register(context, for: registeredSlot)
+                        syncLocalBridgeDocumentStatus()
                         if isGeminiDrawerOpen {
                             DispatchQueue.main.async {
                                 drawerContextVersion &+= 1
@@ -619,17 +668,22 @@ struct DocumentEditorContainerView: View {
                     isSplitMode: isSplitMode,
                     isGeminiDrawerOpen: isGeminiDrawerOpen,
                     isPortalBrowserOpen: isPortalBrowserOpen,
+                    isLocalBridgeRunning: bridgeServer.isRunning,
                     isRegionTranslateActive: regionTranslatePane == slot,
                     toolPickerManager: toolPickerManager,
                     onClose: onClose,
                     onToggleSplitView: toggleSplitView,
                     onToggleGeminiDrawer: toggleGeminiDrawer,
                     onTogglePortalBrowser: togglePortalBrowser,
+                    onOpenLocalBridge: {
+                        activeModalSheet = .localBridge
+                    },
                     onStartRegionTranslate: {
                         startRegionTranslation(in: slot)
                     },
                     onRegisterPaneContext: { registeredSlot, context in
                         paneContextRegistry.register(context, for: registeredSlot)
+                        syncLocalBridgeDocumentStatus()
                         if isGeminiDrawerOpen {
                             DispatchQueue.main.async {
                                 drawerContextVersion &+= 1

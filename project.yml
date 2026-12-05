@@ -31,6 +31,7 @@ targets:
       - sdk: VisionKit.framework
       - sdk: PhotosUI.framework
       - sdk: NaturalLanguage.framework
+      - sdk: Network.framework
     settings:
       base:
         PRODUCT_NAME: NiraNotes

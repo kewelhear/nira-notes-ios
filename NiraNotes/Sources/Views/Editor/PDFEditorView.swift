@@ -9,12 +9,14 @@ struct PDFEditorView: View {
     let isSplitMode: Bool
     let isGeminiDrawerOpen: Bool
     let isPortalBrowserOpen: Bool
+    let isLocalBridgeRunning: Bool
     let isRegionTranslateActive: Bool
     @Bindable var toolPickerManager: WorkspaceToolPickerManager
     let onClose: () -> Void
     let onToggleSplitView: () -> Void
     let onToggleGeminiDrawer: () -> Void
     let onTogglePortalBrowser: () -> Void
+    let onOpenLocalBridge: () -> Void
     let onStartRegionTranslate: () -> Void
     let onRegisterPaneContext: (EditorPaneSlot, EditorPaneContext) -> Void
     let onRegionCaptured: (UIImage, String) -> Void
@@ -474,6 +476,16 @@ struct PDFEditorView: View {
                 )
             }
 
+            Button {
+                controller.saveAll()
+                onOpenLocalBridge()
+            } label: {
+                Label(
+                    isLocalBridgeRunning ? "PC ile Bağlan (Wi-Fi • Aktif)" : "PC ile Bağlan (Wi-Fi)",
+                    systemImage: "wifi"
+                )
+            }
+
             Divider()
 
             Button {
@@ -497,21 +509,34 @@ struct PDFEditorView: View {
                 Label("Sayfayı Temizle", systemImage: "eraser")
             }
         } label: {
-            if compact {
-                Image(systemName: "doc.text")
-                    .font(.subheadline.weight(.medium))
-                    .frame(width: 26, height: 26)
-                    .foregroundStyle((isTranslating || isPortalBrowserOpen) ? Color.accentColor : Color.primary)
-            } else {
-                Image(systemName: "doc.text")
-                    .font(.body.weight(.medium))
-                    .frame(width: 30, height: 30)
+            ZStack(alignment: .topTrailing) {
+                if compact {
+                    Image(systemName: "doc.text")
+                        .font(.subheadline.weight(.medium))
+                        .frame(width: 26, height: 26)
+                        .foregroundStyle((isTranslating || isPortalBrowserOpen) ? Color.accentColor : Color.primary)
+                } else {
+                    Image(systemName: "doc.text")
+                        .font(.body.weight(.medium))
+                        .frame(width: 30, height: 30)
+                }
+
+                if isLocalBridgeRunning {
+                    Circle()
+                        .fill(Color.green)
+                        .frame(width: 8, height: 8)
+                        .overlay(
+                            Circle()
+                                .stroke(Color(uiColor: .systemBackground), lineWidth: 1.5)
+                        )
+                        .offset(x: 1, y: -1)
+                }
             }
         }
         .buttonStyle(.bordered)
         .controlSize(.small)
         .tint((isTranslating || isPortalBrowserOpen) ? Color.accentColor : nil)
-        .help("Sayfa Araçları (Yerinde Çeviri, Mini Tarayıcı, Hızlı İşlemler)")
+        .help("Sayfa Araçları (Yerinde Çeviri, Mini Tarayıcı, PC ile Bağlan)")
     }
 
     // MARK: - Reusable Subviews

@@ -670,11 +670,14 @@ final class WorkspaceToolPickerManager {
         onRequestInsertMedia?(source)
     }
 
-    func insertImagesIntoActivePane(_ images: [UIImage]) {
-        guard !images.isEmpty else { return }
+    @discardableResult
+    func insertImagesIntoActivePane(_ images: [UIImage]) -> Bool {
+        guard !images.isEmpty else { return false }
         if let handler = paneInsertImageHandlers[activePane] ?? paneInsertImageHandlers[.primary] {
             handler(images)
+            return true
         }
+        return false
     }
 
     func updateUndoState(for pane: EditorPaneSlot, canUndo: Bool, canRedo: Bool) {
