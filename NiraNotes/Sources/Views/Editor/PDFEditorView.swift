@@ -11,6 +11,7 @@ struct PDFEditorView: View {
     let isPortalBrowserOpen: Bool
     let isLocalBridgeRunning: Bool
     let isRegionTranslateActive: Bool
+    let scrollMode: DocumentScrollMode
     @Bindable var toolPickerManager: WorkspaceToolPickerManager
     let onClose: () -> Void
     let onToggleSplitView: () -> Void
@@ -72,6 +73,7 @@ struct PDFEditorView: View {
                                 pdfURL: pdfURL,
                                 initialPageIndex: doc.lastViewedPageIndex,
                                 pencilOnlyMode: store.pencilOnlyMode,
+                                scrollMode: scrollMode,
                                 paneSlot: paneSlot,
                                 toolPickerManager: toolPickerManager,
                                 store: store,

@@ -566,20 +566,31 @@ final class WorkspaceToolPickerManager {
 
     // MARK: - Apple Pencil Double Tap
 
+    @ObservationIgnored
+    private var lastDoubleTapTimestamp: CFTimeInterval = 0
+
     func handlePencilDoubleTap() {
-        switch pencilDoubleTapAction {
-        case .disabled:
-            return
-        case .switchToEraser:
-            if selectedTool == .eraser {
-                selectedTool = previousNonEraserTool
-            } else {
-                previousNonEraserTool = selectedTool
-                selectedTool = .eraser
+        let now = CACurrentMediaTime()
+        guard now - lastDoubleTapTimestamp >= 0.15 else { return }
+        lastDoubleTapTimestamp = now
+
+        DispatchQueue.main.async { [weak self] in
+            guard let self else { return }
+            switch self.pencilDoubleTapAction {
+            case .disabled:
+                return
+            case .switchToEraser:
+                if self.selectedTool != .eraser {
+                    self.previousNonEraserTool = self.selectedTool
+                    self.selectedTool = .eraser
+                } else {
+                    let restoredTool = self.previousNonEraserTool == .eraser ? .ballpoint : self.previousNonEraserTool
+                    self.selectedTool = restoredTool
+                }
+            case .switchToLastTool:
+                let target = self.previousTool
+                self.selectedTool = target
             }
-        case .switchToLastTool:
-            let target = previousTool
-            selectedTool = target
         }
     }
 
@@ -774,16 +785,23 @@ final class PassiveFocusGestureRecognizer: UIGestureRecognizer, UIGestureRecogni
 }
 
 /// Bridges Apple Pencil body double-tap (`UIPencilInteraction`) to `WorkspaceToolPickerManager`.
+/// Uses exclusively the single modern iOS 17.5+/18 `pencilInteraction(_:didReceiveTap:)` entry point
+/// with a 150 ms debounce guard so double-tap never double-fires and cancels itself.
 @MainActor
 final class PencilDoubleTapCoordinator: NSObject, @preconcurrency UIPencilInteractionDelegate {
     private let onDoubleTap: @MainActor () -> Void
+    private var lastTapTimestamp: CFTimeInterval = 0
+    private let debounceInterval: CFTimeInterval = 0.15
 
     init(onDoubleTap: @escaping @MainActor () -> Void) {
         self.onDoubleTap = onDoubleTap
         super.init()
     }
 
-    func pencilInteractionDidTap(_ interaction: UIPencilInteraction) {
+    func pencilInteraction(_ interaction: UIPencilInteraction, didReceiveTap tap: UIPencilInteraction.Tap) {
+        let now = CACurrentMediaTime()
+        guard now - lastTapTimestamp >= debounceInterval else { return }
+        lastTapTimestamp = now
         onDoubleTap()
     }
 }

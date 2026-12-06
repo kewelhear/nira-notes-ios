@@ -26,6 +26,7 @@ struct NotebookEditorView: View {
     let isPortalBrowserOpen: Bool
     let isLocalBridgeRunning: Bool
     let isRegionTranslateActive: Bool
+    let scrollMode: DocumentScrollMode
     @Bindable var toolPickerManager: WorkspaceToolPickerManager
     let onClose: () -> Void
     let onToggleSplitView: () -> Void
@@ -121,6 +122,7 @@ struct NotebookEditorView: View {
                         },
                         initialPageIndex: doc.lastViewedPageIndex,
                         pencilOnlyMode: store.pencilOnlyMode,
+                        scrollMode: scrollMode,
                         paneSlot: paneSlot,
                         toolPickerManager: toolPickerManager,
                         store: store,

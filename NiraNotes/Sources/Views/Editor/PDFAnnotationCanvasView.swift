@@ -239,6 +239,8 @@ final class PDFPageSlotView: UIView, PKCanvasViewDelegate {
     var onDrawingChanged: ((Int, PKDrawing) -> Void)?
     var onUndoStateChanged: (() -> Void)?
     var onPageBecameActive: ((Int) -> Void)?
+    var onStrokeDidBegin: (() -> Void)?
+    var onStrokeDidEnd: (() -> Void)?
 
     private(set) var isActivelyDrawing: Bool = false
     private var isLoadingDrawing = false
@@ -247,7 +249,6 @@ final class PDFPageSlotView: UIView, PKCanvasViewDelegate {
     private var pendingSaveWorkItem: DispatchWorkItem?
     private var loadPageTask: Task<Void, Never>?
     private var pageLoadGeneration: Int = 0
-    private var pencilDoubleTapCoordinator: PencilDoubleTapCoordinator?
 
     override init(frame: CGRect) {
         super.init(frame: frame.integral)
@@ -293,14 +294,6 @@ final class PDFPageSlotView: UIView, PKCanvasViewDelegate {
             }
         }
         canvasView.addGestureRecognizer(focusRecognizer)
-
-        let coordinator = PencilDoubleTapCoordinator { [weak self] in
-            self?.toolPickerManager?.handlePencilDoubleTap()
-        }
-        self.pencilDoubleTapCoordinator = coordinator
-        let pencilInteraction = UIPencilInteraction()
-        pencilInteraction.delegate = coordinator
-        canvasView.addInteraction(pencilInteraction)
 
         addSubview(canvasView)
 
@@ -517,6 +510,7 @@ final class PDFPageSlotView: UIView, PKCanvasViewDelegate {
 
     func canvasViewDidBeginUsingTool(_ canvasView: PKCanvasView) {
         isActivelyDrawing = true
+        onStrokeDidBegin?()
         imageLayerController.deselect()
         if toolPickerManager?.activePane != paneSlot {
             requestFocus()
@@ -525,6 +519,7 @@ final class PDFPageSlotView: UIView, PKCanvasViewDelegate {
 
     func canvasViewDidEndUsingTool(_ canvasView: PKCanvasView) {
         isActivelyDrawing = false
+        onStrokeDidEnd?()
         requestFocus()
         if pageIndex >= 0 {
             onPageBecameActive?(pageIndex)
@@ -563,11 +558,15 @@ private struct PDFTranslationState {
 /// Single native UIKit `UIScrollView` continuous vertical PDF container (Acrobat / GoodNotes style).
 /// Stacks all PDF pages vertically with 16 pt spacing inside one zoomable `pagesContentView`,
 /// handles smooth 0.75x–4.0x pinch-zoom and scrolling with zero gesture clashes,
-/// and mounts high-resolution `TiledPDFPageUIView` + `PKCanvasView` slots only for visible `±1` pages.
+/// hosts the single top-level `UIPencilInteraction` and stylus hover lock, and virtualizes pages.
 final class NiraPDFScrollContainerView: UIView, UIScrollViewDelegate {
     let scrollView = NiraDocumentScrollView()
     let pagesContentView = UIView()
     private let loadingIndicator = UIActivityIndicatorView(style: .large)
+
+    /// Single top-level Apple Pencil double-tap interaction owned by the container (strong delegate ref).
+    private var pencilDoubleTapCoordinator: PencilDoubleTapCoordinator?
+    private let pencilInteraction = UIPencilInteraction()
 
     weak var toolPickerManager: WorkspaceToolPickerManager?
     weak var controller: PDFEditorController?
@@ -584,6 +583,7 @@ final class NiraPDFScrollContainerView: UIView, UIScrollViewDelegate {
     private var activePageIndex: Int = 0
     private var pendingInitialPageIndex: Int = 0
     private var pencilOnlyMode: Bool = false
+    private var scrollMode: DocumentScrollMode = .oneFinger
     private var hasAppliedInitialFit: Bool = false
     private var lastBoundsSize: CGSize = .zero
     private var loadDocumentTask: Task<Void, Never>?
@@ -624,9 +624,9 @@ final class NiraPDFScrollContainerView: UIView, UIScrollViewDelegate {
         scrollView.maximumZoomScale = 4.0
         scrollView.bouncesZoom = true
         scrollView.bounces = true
-        scrollView.alwaysBounceVertical = true
+        scrollView.alwaysBounceVertical = false
         scrollView.alwaysBounceHorizontal = false
-        scrollView.decelerationRate = .normal
+        scrollView.decelerationRate = NiraDocumentScrollView.weightedDecelerationRate
         scrollView.delaysContentTouches = false
         scrollView.canCancelContentTouches = true
         scrollView.contentInsetAdjustmentBehavior = .never
@@ -653,6 +653,30 @@ final class NiraPDFScrollContainerView: UIView, UIScrollViewDelegate {
             loadingIndicator.centerXAnchor.constraint(equalTo: centerXAnchor),
             loadingIndicator.centerYAnchor.constraint(equalTo: centerYAnchor)
         ])
+
+        // Single top-level Apple Pencil double-tap interaction
+        let doubleTapCoordinator = PencilDoubleTapCoordinator { [weak self] in
+            self?.toolPickerManager?.handlePencilDoubleTap()
+        }
+        self.pencilDoubleTapCoordinator = doubleTapCoordinator
+        pencilInteraction.delegate = doubleTapCoordinator
+        addInteraction(pencilInteraction)
+
+        // Stylus-only hover recognizer to lock 1-finger scroll as Apple Pencil approaches the glass
+        let hoverRecognizer = UIHoverGestureRecognizer(target: self, action: #selector(handlePencilHover(_:)))
+        hoverRecognizer.allowedTouchTypes = [NSNumber(value: UITouch.TouchType.pencil.rawValue)]
+        addGestureRecognizer(hoverRecognizer)
+    }
+
+    @objc private func handlePencilHover(_ recognizer: UIHoverGestureRecognizer) {
+        switch recognizer.state {
+        case .began, .changed:
+            scrollView.setPencilHovering(true)
+        case .ended, .cancelled, .failed:
+            scrollView.setPencilHovering(false)
+        default:
+            break
+        }
     }
 
     override func layoutSubviews() {
@@ -681,9 +705,10 @@ final class NiraPDFScrollContainerView: UIView, UIScrollViewDelegate {
 
     // MARK: - Document Loading
 
-    func setPencilOnly(_ pencilOnly: Bool) {
+    func setScrollPolicy(pencilOnly: Bool, scrollMode: DocumentScrollMode) {
         pencilOnlyMode = pencilOnly
-        scrollView.panGestureRecognizer.minimumNumberOfTouches = pencilOnly ? 1 : 2
+        self.scrollMode = scrollMode
+        scrollView.updateScrollPolicy(pencilOnly: pencilOnly, scrollMode: scrollMode)
         for slot in mountedSlots.values {
             slot.setPencilOnly(pencilOnly)
         }
@@ -932,6 +957,12 @@ final class NiraPDFScrollContainerView: UIView, UIScrollViewDelegate {
                 slot.onPageBecameActive = { [weak self] activeIdx in
                     self?.setActivePageIndex(activeIdx)
                 }
+                slot.onStrokeDidBegin = { [weak self] in
+                    self?.scrollView.setPencilStrokeActive(true)
+                }
+                slot.onStrokeDidEnd = { [weak self] in
+                    self?.scrollView.setPencilStrokeActive(false)
+                }
 
                 pagesContentView.addSubview(slot)
                 mountedSlots[idx] = slot
@@ -1023,6 +1054,8 @@ final class NiraPDFScrollContainerView: UIView, UIScrollViewDelegate {
     }
 
     func cancelAndTeardown() {
+        scrollView.cancelPendingLockTimers()
+        pencilInteraction.isEnabled = false
         persistAllMountedDrawingsNow()
         loadDocumentTask?.cancel()
         loadDocumentTask = nil
@@ -1126,6 +1159,7 @@ struct PDFAnnotationCanvasView: UIViewRepresentable {
     let pdfURL: URL
     let initialPageIndex: Int
     let pencilOnlyMode: Bool
+    let scrollMode: DocumentScrollMode
     let paneSlot: EditorPaneSlot
     let toolPickerManager: WorkspaceToolPickerManager
     let store: LibraryStore
@@ -1137,7 +1171,7 @@ struct PDFAnnotationCanvasView: UIViewRepresentable {
         container.toolPickerManager = toolPickerManager
         container.controller = controller
         container.store = store
-        container.setPencilOnly(pencilOnlyMode)
+        container.setScrollPolicy(pencilOnly: pencilOnlyMode, scrollMode: scrollMode)
 
         controller.containerView = container
         toolPickerManager.registerUndoRedoHandlers(
@@ -1166,7 +1200,7 @@ struct PDFAnnotationCanvasView: UIViewRepresentable {
         uiView.toolPickerManager = toolPickerManager
         uiView.controller = controller
         uiView.store = store
-        uiView.setPencilOnly(pencilOnlyMode)
+        uiView.setScrollPolicy(pencilOnly: pencilOnlyMode, scrollMode: scrollMode)
 
         toolPickerManager.registerUndoRedoHandlers(
             for: paneSlot,

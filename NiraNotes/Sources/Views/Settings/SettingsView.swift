@@ -91,6 +91,31 @@ struct SettingsView: View {
                         }
                     }
 
+                    VStack(alignment: .leading, spacing: 6) {
+                        Text(isEnglish ? "Scroll Mode" : "Kaydırma Modu")
+                            .font(.body)
+
+                        Picker(isEnglish ? "Scroll Mode" : "Kaydırma Modu", selection: $appSettings.documentScrollMode) {
+                            ForEach(DocumentScrollMode.allCases) { mode in
+                                Text(mode.displayName(isEnglish: isEnglish)).tag(mode)
+                            }
+                        }
+                        .pickerStyle(.segmented)
+
+                        Text(
+                            appSettings.documentScrollMode == .twoFingers
+                                ? (isEnglish
+                                    ? "Only 2 fingers can scroll and zoom. Single-finger and palm touches never move the page."
+                                    : "Yalnızca 2 parmakla kaydırma ve yakınlaştırma yapılır. Tek parmak ve avuç içi sayfayı hiç oynatmaz.")
+                                : (isEnglish
+                                    ? "1 finger scrolls in Pencil-Only mode, automatically locked during hover and right after strokes."
+                                    : "Sadece Kalem modunda 1 parmakla kaydırılır; Apple Pencil yaklaştığında ve yazı sonrası otomatik kilitlenir.")
+                        )
+                        .font(.caption)
+                        .foregroundStyle(Color.secondary)
+                    }
+                    .padding(.vertical, 2)
+
                     Toggle(isOn: $store.pencilOnlyMode) {
                         VStack(alignment: .leading, spacing: 2) {
                             Text(isEnglish ? "Palm Rejection (Apple Pencil Only)" : "Avuç İçi Reddi (Sadece Kalem)")

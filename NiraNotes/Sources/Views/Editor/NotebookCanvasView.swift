@@ -3,10 +3,33 @@ import PencilKit
 import SwiftUI
 import UIKit
 
-/// Custom `UIScrollView` shared by Notebook and PDF editors that completely isolates Apple Pencil
-/// strokes from scroll/pan/pinch contention while allowing smooth 1-finger scroll (Pencil-Only mode)
-/// and 2-finger pinch-to-zoom / pan directly over any `PKCanvasView` page.
+/// Custom `UIScrollView` shared by Notebook and PDF editors that isolates Apple Pencil
+/// strokes from scroll/pan/pinch contention, applies heavier controlled deceleration (`0.988`),
+/// rejects broad palm touches (`majorRadius > 28`), and locks 1-finger scrolling while Apple Pencil
+/// hovers or for `0.35 s` after lifting the tip.
 final class NiraDocumentScrollView: UIScrollView, UIGestureRecognizerDelegate {
+    private var isPencilOnlyMode: Bool = false
+    private var scrollMode: DocumentScrollMode = .oneFinger
+    private var isPencilHovering: Bool = false
+    private var isPencilStrokeActive: Bool = false
+    private var postStrokeLockUntil: CFTimeInterval = 0
+    private var postStrokeUnlockWorkItem: DispatchWorkItem?
+
+    private static let palmMajorRadiusThreshold: CGFloat = 28.0
+    private static let postStrokeLockDuration: CFTimeInterval = 0.35
+    static let weightedDecelerationRate = UIScrollView.DecelerationRate(rawValue: 0.988)
+
+    private var isSingleFingerScrollLocked: Bool {
+        isPencilHovering || isPencilStrokeActive || CACurrentMediaTime() < postStrokeLockUntil
+    }
+
+    private var requiredPanTouches: Int {
+        if scrollMode == .twoFingers || !isPencilOnlyMode || isSingleFingerScrollLocked {
+            return 2
+        }
+        return 1
+    }
+
     override init(frame: CGRect) {
         super.init(frame: frame)
         configureTouchIsolation()
@@ -25,20 +48,108 @@ final class NiraDocumentScrollView: UIScrollView, UIGestureRecognizerDelegate {
     func configureTouchIsolation() {
         delaysContentTouches = false
         canCancelContentTouches = true
+        decelerationRate = Self.weightedDecelerationRate
+        bounces = true
+        alwaysBounceVertical = false
+        alwaysBounceHorizontal = false
         panGestureRecognizer.allowedTouchTypes = [NSNumber(value: UITouch.TouchType.direct.rawValue)]
         pinchGestureRecognizer?.allowedTouchTypes = [NSNumber(value: UITouch.TouchType.direct.rawValue)]
+        refreshPanTouchRequirement()
+    }
+
+    func updateScrollPolicy(pencilOnly: Bool, scrollMode: DocumentScrollMode) {
+        self.isPencilOnlyMode = pencilOnly
+        self.scrollMode = scrollMode
+        refreshPanTouchRequirement()
+    }
+
+    func setPencilHovering(_ hovering: Bool) {
+        if hovering {
+            postStrokeUnlockWorkItem?.cancel()
+            postStrokeUnlockWorkItem = nil
+            isPencilHovering = true
+            refreshPanTouchRequirement()
+
+            // Immediately abort any accidental 1-finger / palm drift when Apple Pencil approaches the screen
+            if panGestureRecognizer.numberOfTouches == 1,
+               (panGestureRecognizer.state == .began || panGestureRecognizer.state == .changed) {
+                panGestureRecognizer.isEnabled = false
+                panGestureRecognizer.isEnabled = true
+            }
+        } else {
+            let wasHovering = isPencilHovering
+            isPencilHovering = false
+            if wasHovering {
+                armPostStrokeScrollLock()
+            }
+            refreshPanTouchRequirement()
+        }
+    }
+
+    func setPencilStrokeActive(_ active: Bool) {
+        if active {
+            postStrokeUnlockWorkItem?.cancel()
+            postStrokeUnlockWorkItem = nil
+            isPencilStrokeActive = true
+            refreshPanTouchRequirement()
+        } else {
+            isPencilStrokeActive = false
+            armPostStrokeScrollLock()
+            refreshPanTouchRequirement()
+        }
+    }
+
+    func cancelPendingLockTimers() {
+        postStrokeUnlockWorkItem?.cancel()
+        postStrokeUnlockWorkItem = nil
+        isPencilHovering = false
+        isPencilStrokeActive = false
+        postStrokeLockUntil = 0
+    }
+
+    private func armPostStrokeScrollLock() {
+        postStrokeUnlockWorkItem?.cancel()
+        postStrokeLockUntil = CACurrentMediaTime() + Self.postStrokeLockDuration
+        let item = DispatchWorkItem { [weak self] in
+            self?.refreshPanTouchRequirement()
+        }
+        postStrokeUnlockWorkItem = item
+        DispatchQueue.main.asyncAfter(deadline: .now() + Self.postStrokeLockDuration + 0.01, execute: item)
+    }
+
+    private func refreshPanTouchRequirement() {
+        let target = requiredPanTouches
+        if panGestureRecognizer.minimumNumberOfTouches != target {
+            panGestureRecognizer.minimumNumberOfTouches = target
+        }
     }
 
     override func touchesShouldCancel(in view: UIView) -> Bool {
         // Allow finger pan & 2-finger pinch-to-zoom to cancel content touches inside pages;
-        // Apple Pencil touches never reach pan/pinch due to allowedTouchTypes and shouldReceive.
+        // Apple Pencil and broad palm touches never reach pan/pinch due to allowedTouchTypes and shouldReceive.
         return true
     }
 
+    override func gestureRecognizerShouldBegin(_ gestureRecognizer: UIGestureRecognizer) -> Bool {
+        if gestureRecognizer === panGestureRecognizer {
+            let touchCount = panGestureRecognizer.numberOfTouches
+            if touchCount > 0 && touchCount < requiredPanTouches {
+                return false
+            }
+        }
+        return super.gestureRecognizerShouldBegin(gestureRecognizer)
+    }
+
     func gestureRecognizer(_ gestureRecognizer: UIGestureRecognizer, shouldReceive touch: UITouch) -> Bool {
-        if (gestureRecognizer === panGestureRecognizer || gestureRecognizer === pinchGestureRecognizer),
-           touch.type == .pencil {
-            return false
+        if gestureRecognizer === panGestureRecognizer || gestureRecognizer === pinchGestureRecognizer {
+            // 1. Apple Pencil touches must never be intercepted by scroll/zoom
+            if touch.type == .pencil {
+                return false
+            }
+            // 2. Reject broad palm / heel-of-hand touches (> 28 pt radius)
+            if touch.majorRadius > Self.palmMajorRadiusThreshold {
+                return false
+            }
         }
         return true
     }
@@ -258,6 +369,8 @@ final class NotebookPageSlotView: UIView, PKCanvasViewDelegate {
     var onDrawingChanged: ((UUID, PKDrawing, CGFloat) -> Void)?
     var onUndoStateChanged: (() -> Void)?
     var onPageBecameActive: ((Int, UUID) -> Void)?
+    var onStrokeDidBegin: (() -> Void)?
+    var onStrokeDidEnd: (() -> Void)?
 
     private(set) var isActivelyDrawing: Bool = false
     private var isLoadingDrawing = false
@@ -266,7 +379,6 @@ final class NotebookPageSlotView: UIView, PKCanvasViewDelegate {
     private var pendingSaveWorkItem: DispatchWorkItem?
     private var loadPageTask: Task<Void, Never>?
     private var pageLoadGeneration: Int = 0
-    private var pencilDoubleTapCoordinator: PencilDoubleTapCoordinator?
 
     override init(frame: CGRect) {
         super.init(frame: frame.integral)
@@ -313,14 +425,6 @@ final class NotebookPageSlotView: UIView, PKCanvasViewDelegate {
             }
         }
         canvasView.addGestureRecognizer(focusRecognizer)
-
-        let coordinator = PencilDoubleTapCoordinator { [weak self] in
-            self?.toolPickerManager?.handlePencilDoubleTap()
-        }
-        self.pencilDoubleTapCoordinator = coordinator
-        let pencilInteraction = UIPencilInteraction()
-        pencilInteraction.delegate = coordinator
-        canvasView.addInteraction(pencilInteraction)
 
         addSubview(canvasView)
 
@@ -532,6 +636,7 @@ final class NotebookPageSlotView: UIView, PKCanvasViewDelegate {
 
     func canvasViewDidBeginUsingTool(_ canvasView: PKCanvasView) {
         isActivelyDrawing = true
+        onStrokeDidBegin?()
         imageLayerController.deselect()
         // Only focus immediately if switching panes in Split View; avoid mid-stroke SwiftUI state churn
         if toolPickerManager?.activePane != paneSlot {
@@ -541,6 +646,7 @@ final class NotebookPageSlotView: UIView, PKCanvasViewDelegate {
 
     func canvasViewDidEndUsingTool(_ canvasView: PKCanvasView) {
         isActivelyDrawing = false
+        onStrokeDidEnd?()
         requestFocus()
         if let pageID {
             onPageBecameActive?(pageIndex, pageID)
@@ -581,11 +687,15 @@ private struct NotebookTranslationState {
 /// Single native UIKit `UIScrollView` continuous vertical notebook container.
 /// Stacks all notebook pages (including mixed page sizes and custom per-page templates) vertically
 /// with 16 pt spacing inside one zoomable `pagesContentView`, handles smooth `0.75x`–`4.0x` zoom,
-/// and virtualizes off-screen pages outside the visible `±1` window.
+/// hosts the single top-level `UIPencilInteraction` and stylus hover lock, and virtualizes off-screen pages.
 final class NiraNotebookScrollContainerView: UIView, UIScrollViewDelegate {
     let scrollView = NiraDocumentScrollView()
     let pagesContentView = UIView()
     private let addPageButton = UIButton(type: .system)
+
+    /// Single top-level Apple Pencil double-tap interaction owned by the container (strong delegate ref).
+    private var pencilDoubleTapCoordinator: PencilDoubleTapCoordinator?
+    private let pencilInteraction = UIPencilInteraction()
 
     weak var toolPickerManager: WorkspaceToolPickerManager?
     weak var store: LibraryStore?
@@ -596,6 +706,7 @@ final class NiraNotebookScrollContainerView: UIView, UIScrollViewDelegate {
     private var documentID: UUID?
     private var pages: [NotebookPageRenderConfig] = []
     private var pencilOnlyMode: Bool = false
+    private var scrollMode: DocumentScrollMode = .oneFinger
     private var pendingInitialPageIndex: Int = 0
 
     private var pageFrames: [CGRect] = []
@@ -644,9 +755,9 @@ final class NiraNotebookScrollContainerView: UIView, UIScrollViewDelegate {
         scrollView.maximumZoomScale = 4.0
         scrollView.bouncesZoom = true
         scrollView.bounces = true
-        scrollView.alwaysBounceVertical = true
+        scrollView.alwaysBounceVertical = false
         scrollView.alwaysBounceHorizontal = false
-        scrollView.decelerationRate = .normal
+        scrollView.decelerationRate = NiraDocumentScrollView.weightedDecelerationRate
         scrollView.delaysContentTouches = false
         scrollView.canCancelContentTouches = true
         scrollView.contentInsetAdjustmentBehavior = .never
@@ -676,6 +787,30 @@ final class NiraNotebookScrollContainerView: UIView, UIScrollViewDelegate {
         addPageButton.configuration = buttonConfig
         addPageButton.addTarget(self, action: #selector(handleAddPageTapped), for: .touchUpInside)
         pagesContentView.addSubview(addPageButton)
+
+        // Single top-level Apple Pencil double-tap interaction
+        let doubleTapCoordinator = PencilDoubleTapCoordinator { [weak self] in
+            self?.toolPickerManager?.handlePencilDoubleTap()
+        }
+        self.pencilDoubleTapCoordinator = doubleTapCoordinator
+        pencilInteraction.delegate = doubleTapCoordinator
+        addInteraction(pencilInteraction)
+
+        // Stylus-only hover recognizer to lock 1-finger scroll as Apple Pencil approaches the glass
+        let hoverRecognizer = UIHoverGestureRecognizer(target: self, action: #selector(handlePencilHover(_:)))
+        hoverRecognizer.allowedTouchTypes = [NSNumber(value: UITouch.TouchType.pencil.rawValue)]
+        addGestureRecognizer(hoverRecognizer)
+    }
+
+    @objc private func handlePencilHover(_ recognizer: UIHoverGestureRecognizer) {
+        switch recognizer.state {
+        case .began, .changed:
+            scrollView.setPencilHovering(true)
+        case .ended, .cancelled, .failed:
+            scrollView.setPencilHovering(false)
+        default:
+            break
+        }
     }
 
     @objc private func handleAddPageTapped() {
@@ -715,7 +850,8 @@ final class NiraNotebookScrollContainerView: UIView, UIScrollViewDelegate {
         documentID: UUID,
         pages: [NotebookPageRenderConfig],
         initialPageIndex: Int,
-        pencilOnlyMode: Bool
+        pencilOnlyMode: Bool,
+        scrollMode: DocumentScrollMode
     ) {
         let isNewDocument = self.documentID != documentID
         let oldIDs = self.pages.map(\.id)
@@ -723,7 +859,7 @@ final class NiraNotebookScrollContainerView: UIView, UIScrollViewDelegate {
         let idsChanged = oldIDs != newIDs
         let sizesChanged = self.pages.map { $0.style.pageSize } != pages.map { $0.style.pageSize }
         let anyStyleChanged = self.pages != pages
-        let policyChanged = self.pencilOnlyMode != pencilOnlyMode
+        let policyChanged = self.pencilOnlyMode != pencilOnlyMode || self.scrollMode != scrollMode
 
         if isNewDocument {
             persistAllMountedDrawingsNow()
@@ -737,6 +873,7 @@ final class NiraNotebookScrollContainerView: UIView, UIScrollViewDelegate {
         }
 
         self.pencilOnlyMode = pencilOnlyMode
+        self.scrollMode = scrollMode
 
         if isNewDocument || policyChanged {
             applyPencilOnlyPolicy()
@@ -774,8 +911,7 @@ final class NiraNotebookScrollContainerView: UIView, UIScrollViewDelegate {
     }
 
     private func applyPencilOnlyPolicy() {
-        // When Apple Pencil only mode is active, 1 finger scrolls smoothly; otherwise 1 finger draws and 2 fingers scroll/zoom
-        scrollView.panGestureRecognizer.minimumNumberOfTouches = pencilOnlyMode ? 1 : 2
+        scrollView.updateScrollPolicy(pencilOnly: pencilOnlyMode, scrollMode: scrollMode)
         for slot in mountedSlots.values {
             slot.setPencilOnly(pencilOnlyMode)
         }
@@ -1008,6 +1144,12 @@ final class NiraNotebookScrollContainerView: UIView, UIScrollViewDelegate {
                 slot.onPageBecameActive = { [weak self] activeIdx, _ in
                     self?.setActivePageIndex(activeIdx)
                 }
+                slot.onStrokeDidBegin = { [weak self] in
+                    self?.scrollView.setPencilStrokeActive(true)
+                }
+                slot.onStrokeDidEnd = { [weak self] in
+                    self?.scrollView.setPencilStrokeActive(false)
+                }
 
                 pagesContentView.addSubview(slot)
                 pagesContentView.bringSubviewToFront(addPageButton)
@@ -1103,6 +1245,8 @@ final class NiraNotebookScrollContainerView: UIView, UIScrollViewDelegate {
     }
 
     func cancelAndTeardown() {
+        scrollView.cancelPendingLockTimers()
+        pencilInteraction.isEnabled = false
         persistAllMountedDrawingsNow()
         unmountAllSlots()
     }
@@ -1208,6 +1352,7 @@ struct NotebookCanvasView: UIViewRepresentable {
     let pages: [NotebookPageRenderConfig]
     let initialPageIndex: Int
     let pencilOnlyMode: Bool
+    let scrollMode: DocumentScrollMode
     let paneSlot: EditorPaneSlot
     let toolPickerManager: WorkspaceToolPickerManager
     let store: LibraryStore
@@ -1236,7 +1381,8 @@ struct NotebookCanvasView: UIViewRepresentable {
             documentID: documentID,
             pages: pages,
             initialPageIndex: initialPageIndex,
-            pencilOnlyMode: pencilOnlyMode
+            pencilOnlyMode: pencilOnlyMode,
+            scrollMode: scrollMode
         )
         return container
     }
@@ -1266,7 +1412,8 @@ struct NotebookCanvasView: UIViewRepresentable {
             documentID: documentID,
             pages: pages,
             initialPageIndex: initialPageIndex,
-            pencilOnlyMode: pencilOnlyMode
+            pencilOnlyMode: pencilOnlyMode,
+            scrollMode: scrollMode
         )
     }
 

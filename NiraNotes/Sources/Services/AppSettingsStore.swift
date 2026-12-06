@@ -87,6 +87,27 @@ enum PencilDoubleTapAction: String, CaseIterable, Identifiable, Codable, Sendabl
     }
 }
 
+enum DocumentScrollMode: String, CaseIterable, Identifiable, Codable, Sendable {
+    case oneFinger
+    case twoFingers
+
+    var id: String { rawValue }
+
+    var displayName: String {
+        switch self {
+        case .oneFinger: return "1 Parmak"
+        case .twoFingers: return "2 Parmak"
+        }
+    }
+
+    func displayName(isEnglish: Bool) -> String {
+        switch self {
+        case .oneFinger: return isEnglish ? "1 Finger" : "1 Parmak"
+        case .twoFingers: return isEnglish ? "2 Fingers" : "2 Parmak"
+        }
+    }
+}
+
 struct PortalBookmark: Identifiable, Codable, Hashable, Sendable {
     let id: UUID
     var title: String
@@ -136,6 +157,7 @@ final class AppSettingsStore {
     private static let accentKey = "com.kewelhear.niranotes.app.accentColor"
     private static let languageKey = "com.kewelhear.niranotes.app.language"
     private static let doubleTapKey = "com.kewelhear.niranotes.app.pencilDoubleTap"
+    private static let scrollModeKey = "com.kewelhear.niranotes.app.documentScrollMode"
     private static let drawAndHoldKey = "com.kewelhear.niranotes.app.drawAndHold"
     private static let defaultTemplateKey = "com.kewelhear.niranotes.app.defaultPaperTemplate"
     private static let defaultColorKey = "com.kewelhear.niranotes.app.defaultPaperColor"
@@ -162,6 +184,12 @@ final class AppSettingsStore {
     var pencilDoubleTapAction: PencilDoubleTapAction {
         didSet {
             UserDefaults.standard.set(pencilDoubleTapAction.rawValue, forKey: Self.doubleTapKey)
+        }
+    }
+
+    var documentScrollMode: DocumentScrollMode {
+        didSet {
+            UserDefaults.standard.set(documentScrollMode.rawValue, forKey: Self.scrollModeKey)
         }
     }
 
@@ -205,6 +233,9 @@ final class AppSettingsStore {
 
         self.pencilDoubleTapAction = defaults.string(forKey: Self.doubleTapKey)
             .flatMap(PencilDoubleTapAction.init(rawValue:)) ?? .switchToEraser
+
+        self.documentScrollMode = defaults.string(forKey: Self.scrollModeKey)
+            .flatMap(DocumentScrollMode.init(rawValue:)) ?? .oneFinger
 
         if defaults.object(forKey: Self.drawAndHoldKey) != nil {
             self.drawAndHoldEnabled = defaults.bool(forKey: Self.drawAndHoldKey)
