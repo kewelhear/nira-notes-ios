@@ -108,8 +108,8 @@ struct SettingsView: View {
                                     ? "Only 2 fingers can scroll and zoom. Single-finger and palm touches never move the page."
                                     : "Yalnızca 2 parmakla kaydırma ve yakınlaştırma yapılır. Tek parmak ve avuç içi sayfayı hiç oynatmaz.")
                                 : (isEnglish
-                                    ? "1 finger scrolls in Pencil-Only mode, automatically locked during hover and right after strokes."
-                                    : "Sadece Kalem modunda 1 parmakla kaydırılır; Apple Pencil yaklaştığında ve yazı sonrası otomatik kilitlenir.")
+                                    ? "1 finger scrolls in Pencil-Only mode while 2 fingers always zoom; panning pauses during active Apple Pencil strokes."
+                                    : "Sadece Kalem modunda 1 parmakla kaydırılır, 2 parmakla yakınlaştırılır; aktif Apple Pencil çizimi sırasında kaydırma engellenir.")
                         )
                         .font(.caption)
                         .foregroundStyle(Color.secondary)

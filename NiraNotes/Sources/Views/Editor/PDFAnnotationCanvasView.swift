@@ -558,9 +558,9 @@ private struct PDFTranslationState {
 /// Single native UIKit `UIScrollView` continuous vertical PDF container (Acrobat / GoodNotes style).
 /// Stacks all PDF pages vertically with 16 pt spacing inside one zoomable `pagesContentView`,
 /// handles smooth 0.75x–4.0x pinch-zoom and scrolling with zero gesture clashes,
-/// hosts the single top-level `UIPencilInteraction` and stylus hover lock, and virtualizes pages.
+/// hosts the single top-level `UIPencilInteraction`, and virtualizes pages.
 final class NiraPDFScrollContainerView: UIView, UIScrollViewDelegate {
-    let scrollView = NiraDocumentScrollView()
+    let scrollView = NiraScrollView()
     let pagesContentView = UIView()
     private let loadingIndicator = UIActivityIndicatorView(style: .large)
 
@@ -620,20 +620,22 @@ final class NiraPDFScrollContainerView: UIView, UIScrollViewDelegate {
         scrollView.translatesAutoresizingMaskIntoConstraints = false
         scrollView.backgroundColor = .clear
         scrollView.delegate = self
+        scrollView.isScrollEnabled = true
+        scrollView.isUserInteractionEnabled = true
         scrollView.minimumZoomScale = 0.75
         scrollView.maximumZoomScale = 4.0
         scrollView.bouncesZoom = true
         scrollView.bounces = true
         scrollView.alwaysBounceVertical = false
         scrollView.alwaysBounceHorizontal = false
-        scrollView.decelerationRate = NiraDocumentScrollView.weightedDecelerationRate
+        scrollView.decelerationRate = NiraScrollView.weightedDecelerationRate
         scrollView.delaysContentTouches = false
         scrollView.canCancelContentTouches = true
         scrollView.contentInsetAdjustmentBehavior = .never
         scrollView.showsVerticalScrollIndicator = true
         scrollView.showsHorizontalScrollIndicator = true
         // Re-apply after setting zoom limits so lazily-created pinchGestureRecognizer also excludes Apple Pencil
-        scrollView.configureTouchIsolation()
+        scrollView.configureScrollBehavior()
 
         addSubview(scrollView)
         NSLayoutConstraint.activate([
@@ -661,22 +663,6 @@ final class NiraPDFScrollContainerView: UIView, UIScrollViewDelegate {
         self.pencilDoubleTapCoordinator = doubleTapCoordinator
         pencilInteraction.delegate = doubleTapCoordinator
         addInteraction(pencilInteraction)
-
-        // Stylus-only hover recognizer to lock 1-finger scroll as Apple Pencil approaches the glass
-        let hoverRecognizer = UIHoverGestureRecognizer(target: self, action: #selector(handlePencilHover(_:)))
-        hoverRecognizer.allowedTouchTypes = [NSNumber(value: UITouch.TouchType.pencil.rawValue)]
-        addGestureRecognizer(hoverRecognizer)
-    }
-
-    @objc private func handlePencilHover(_ recognizer: UIHoverGestureRecognizer) {
-        switch recognizer.state {
-        case .began, .changed:
-            scrollView.setPencilHovering(true)
-        case .ended, .cancelled, .failed:
-            scrollView.setPencilHovering(false)
-        default:
-            break
-        }
     }
 
     override func layoutSubviews() {
@@ -958,10 +944,10 @@ final class NiraPDFScrollContainerView: UIView, UIScrollViewDelegate {
                     self?.setActivePageIndex(activeIdx)
                 }
                 slot.onStrokeDidBegin = { [weak self] in
-                    self?.scrollView.setPencilStrokeActive(true)
+                    self?.scrollView.isPencilDrawing = true
                 }
                 slot.onStrokeDidEnd = { [weak self] in
-                    self?.scrollView.setPencilStrokeActive(false)
+                    self?.scrollView.isPencilDrawing = false
                 }
 
                 pagesContentView.addSubview(slot)
@@ -1054,7 +1040,7 @@ final class NiraPDFScrollContainerView: UIView, UIScrollViewDelegate {
     }
 
     func cancelAndTeardown() {
-        scrollView.cancelPendingLockTimers()
+        scrollView.isPencilDrawing = false
         pencilInteraction.isEnabled = false
         persistAllMountedDrawingsNow()
         loadDocumentTask?.cancel()
