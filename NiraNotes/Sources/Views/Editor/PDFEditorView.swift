@@ -225,6 +225,7 @@ struct PDFEditorView: View {
             store.flushPendingDrawingWrites()
             store.updateLastViewedPage(documentID: documentID, pageIndex: controller.currentPageIndex)
             store.touchDocument(documentID)
+            store.refreshThumbnailNow(for: documentID, bumpVersion: true)
         }
     }
 

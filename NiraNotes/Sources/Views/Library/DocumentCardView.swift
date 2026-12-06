@@ -9,7 +9,7 @@ struct DocumentCardView: View {
     let onRename: () -> Void
     let onDelete: () -> Void
 
-    @State private var pdfThumbnail: UIImage?
+    @State private var liveThumbnail: UIImage?
 
     private static let dateFormatter: RelativeDateTimeFormatter = {
         let formatter = RelativeDateTimeFormatter()
@@ -17,6 +17,17 @@ struct DocumentCardView: View {
         formatter.unitsStyle = .short
         return formatter
     }()
+
+    private var thumbnailTaskID: String {
+        "\(document.id.uuidString)-\(document.thumbnailVersion)"
+    }
+
+    private var firstPagePaperStyle: PaperTemplateStyle {
+        if let firstPage = document.pages.first {
+            return document.effectiveStyle(for: firstPage)
+        }
+        return document.defaultPaperStyle
+    }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 10) {
@@ -161,40 +172,45 @@ struct DocumentCardView: View {
                 Label("Sil", systemImage: "trash")
             }
         }
-        .task(id: document.id) {
-            guard document.kind == .pdf, let url = store.pdfURL(for: document) else { return }
-            pdfThumbnail = await ThumbnailGenerator.shared.pdfThumbnail(
-                for: document.id,
-                pdfURL: url,
-                targetSize: CGSize(width: 220, height: 280)
+        .task(id: thumbnailTaskID) {
+            let loaded = await ThumbnailGenerator.shared.loadOrGenerateThumbnail(
+                for: document,
+                store: store
             )
+            if !Task.isCancelled {
+                liveThumbnail = loaded
+            }
         }
     }
 
     @ViewBuilder
     private var previewContent: some View {
-        switch document.kind {
-        case .notebook:
-            ZStack {
-                Color(uiColor: .tertiarySystemGroupedBackground)
-                PaperPreviewView(
-                    style: document.defaultPaperStyle,
-                    cornerRadius: 8
-                )
-                .padding(14)
-            }
+        let displayImage = liveThumbnail ?? ThumbnailGenerator.shared.cachedThumbnail(for: document.id)
 
-        case .pdf:
-            ZStack {
-                Color(uiColor: .tertiarySystemGroupedBackground)
-                if let image = pdfThumbnail {
-                    Image(uiImage: image)
-                        .resizable()
-                        .scaledToFit()
-                        .clipShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
-                        .shadow(color: .black.opacity(0.1), radius: 4, x: 0, y: 2)
-                        .padding(10)
-                } else {
+        ZStack {
+            Color(uiColor: .tertiarySystemGroupedBackground)
+
+            if let image = displayImage {
+                Image(uiImage: image)
+                    .resizable()
+                    .scaledToFit()
+                    .clipShape(RoundedRectangle(cornerRadius: 7, style: .continuous))
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 7, style: .continuous)
+                            .strokeBorder(Color.black.opacity(0.08), lineWidth: 0.75)
+                    )
+                    .shadow(color: .black.opacity(0.11), radius: 4, x: 0, y: 2)
+                    .padding(10)
+            } else {
+                switch document.kind {
+                case .notebook:
+                    PaperPreviewView(
+                        style: firstPagePaperStyle,
+                        cornerRadius: 8
+                    )
+                    .padding(14)
+
+                case .pdf:
                     VStack(spacing: 8) {
                         Image(systemName: "doc.richtext.fill")
                             .font(.system(size: 38))

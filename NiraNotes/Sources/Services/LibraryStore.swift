@@ -28,6 +28,9 @@ final class LibraryStore {
     private let encoder: JSONEncoder
     private let decoder: JSONDecoder
 
+    @ObservationIgnored
+    private var pendingThumbnailTasks: [UUID: Task<Void, Never>] = [:]
+
     init(fileManager: FileManager = .default) {
         self.fileManager = fileManager
         self.pencilOnlyMode = UserDefaults.standard.bool(forKey: Self.pencilOnlyKey)
@@ -205,6 +208,53 @@ final class LibraryStore {
         return directoryURL(for: document.id).appendingPathComponent(fileName)
     }
 
+    func thumbnailURL(for documentID: UUID) -> URL {
+        directoryURL(for: documentID).appendingPathComponent("thumbnail.jpg")
+    }
+
+    // MARK: - Live Document Thumbnail Refresh
+
+    /// Schedules a debounced background thumbnail render (used during active drawing/image edits on page 1)
+    /// so `thumbnail.jpg` stays fresh without mutating `@Observable` state mid-stroke.
+    func scheduleThumbnailRefresh(
+        for documentID: UUID,
+        delay: TimeInterval = 1.2,
+        bumpVersion: Bool = false
+    ) {
+        pendingThumbnailTasks[documentID]?.cancel()
+        pendingThumbnailTasks[documentID] = Task { [weak self] in
+            let nanos = UInt64(max(delay, 0.05) * 1_000_000_000)
+            try? await Task.sleep(nanoseconds: nanos)
+            guard !Task.isCancelled, let self else { return }
+            self.pendingThumbnailTasks.removeValue(forKey: documentID)
+            self.refreshThumbnailNow(for: documentID, bumpVersion: bumpVersion)
+        }
+    }
+
+    /// Immediately invalidates the RAM cache, re-renders `thumbnail.jpg` off the Main Thread,
+    /// and optionally bumps `thumbnailVersion` so Library cards refresh immediately.
+    func refreshThumbnailNow(
+        for documentID: UUID,
+        bumpVersion: Bool = true
+    ) {
+        pendingThumbnailTasks[documentID]?.cancel()
+        pendingThumbnailTasks.removeValue(forKey: documentID)
+
+        guard let doc = document(for: documentID) else { return }
+        ThumbnailGenerator.shared.invalidate(documentID: documentID)
+
+        Task { [weak self] in
+            guard let self else { return }
+            _ = await ThumbnailGenerator.shared.regenerateThumbnail(for: doc, store: self)
+            guard bumpVersion,
+                  let idx = self.documents.firstIndex(where: { $0.id == documentID }) else {
+                return
+            }
+            self.documents[idx].thumbnailVersion &+= 1
+            self.saveIndex()
+        }
+    }
+
     // MARK: - Queries
 
     func document(for id: UUID) -> NoteDocument? {
@@ -299,6 +349,7 @@ final class LibraryStore {
         documents.insert(doc, at: 0)
         itemOrder.insert(LibraryGridItem.documentKey(doc.id), at: 0)
         saveIndex()
+        refreshThumbnailNow(for: doc.id, bumpVersion: true)
         return doc
     }
 
@@ -371,6 +422,7 @@ final class LibraryStore {
         documents.insert(document, at: 0)
         itemOrder.insert(LibraryGridItem.documentKey(document.id), at: 0)
         saveIndex()
+        refreshThumbnailNow(for: document.id, bumpVersion: true)
         return document
     }
 
@@ -428,10 +480,13 @@ final class LibraryStore {
         documents.insert(document, at: 0)
         itemOrder.insert(LibraryGridItem.documentKey(document.id), at: 0)
         saveIndex()
+        refreshThumbnailNow(for: document.id, bumpVersion: true)
         return document
     }
 
     func deleteDocument(_ documentID: UUID) {
+        pendingThumbnailTasks[documentID]?.cancel()
+        pendingThumbnailTasks.removeValue(forKey: documentID)
         let docDir = directoryURL(for: documentID)
         if fileManager.fileExists(atPath: docDir.path) {
             try? fileManager.removeItem(at: docDir)
@@ -521,6 +576,7 @@ final class LibraryStore {
             return
         }
 
+        let deletedWasFirstPage = documents[docIndex].pages.first?.id == pageID
         documents[docIndex].pages.removeAll { $0.id == pageID }
         let drawingURL = notebookDrawingURL(documentID: documentID, pageID: pageID)
         if fileManager.fileExists(atPath: drawingURL.path) {
@@ -536,6 +592,9 @@ final class LibraryStore {
         }
         documents[docIndex].updatedAt = Date()
         saveIndex()
+        if deletedWasFirstPage {
+            refreshThumbnailNow(for: documentID, bumpVersion: true)
+        }
     }
 
     func updateNotebookPaper(
@@ -559,6 +618,7 @@ final class LibraryStore {
         if changed {
             documents[docIndex].updatedAt = Date()
             saveIndex()
+            refreshThumbnailNow(for: documentID, bumpVersion: true)
         }
     }
 
@@ -575,11 +635,15 @@ final class LibraryStore {
             return
         }
 
+        let affectsFirstPage: Bool
         switch scope {
         case .currentPageOnly:
             if let pageID,
                let pageIndex = documents[docIndex].pages.firstIndex(where: { $0.id == pageID }) {
                 documents[docIndex].pages[pageIndex].customStyle = style
+                affectsFirstPage = (pageIndex == 0)
+            } else {
+                affectsFirstPage = false
             }
 
         case .entireNotebook:
@@ -592,10 +656,14 @@ final class LibraryStore {
             for idx in documents[docIndex].pages.indices {
                 documents[docIndex].pages[idx].customStyle = nil
             }
+            affectsFirstPage = true
         }
 
         documents[docIndex].updatedAt = Date()
         saveIndex()
+        if affectsFirstPage {
+            refreshThumbnailNow(for: documentID, bumpVersion: true)
+        }
     }
 
     /// Duplicates a notebook page along with its custom style, PencilKit drawing, and placed image attachments.
@@ -664,6 +732,14 @@ final class LibraryStore {
 
     func flushPendingDrawingWrites() {
         Self.drawingWriteQueue.sync {}
+    }
+
+    func awaitPendingDrawingWrites() async {
+        await withCheckedContinuation { continuation in
+            Self.drawingWriteQueue.async {
+                continuation.resume()
+            }
+        }
     }
 
     nonisolated static func readDrawing(at url: URL) -> PKDrawing {
@@ -746,6 +822,10 @@ final class LibraryStore {
         } else {
             Self.drawingWriteQueue.async(execute: writeBlock)
         }
+
+        if document(for: documentID)?.pages.first?.id == pageID {
+            scheduleThumbnailRefresh(for: documentID, delay: 1.4, bumpVersion: false)
+        }
     }
 
     func loadPDFAnnotation(documentID: UUID, pageIndex: Int) -> PKDrawing {
@@ -795,6 +875,10 @@ final class LibraryStore {
             Self.drawingWriteQueue.sync(execute: writeBlock)
         } else {
             Self.drawingWriteQueue.async(execute: writeBlock)
+        }
+
+        if pageIndex == 0 {
+            scheduleThumbnailRefresh(for: documentID, delay: 1.4, bumpVersion: false)
         }
     }
 
@@ -874,6 +958,23 @@ final class LibraryStore {
                 }
             } else if let encodedData {
                 try? encodedData.write(to: metadataURL, options: [.atomic])
+            }
+        }
+
+        if let doc = document(for: documentID) {
+            let affectsFirstPage: Bool
+            switch doc.kind {
+            case .notebook:
+                if let firstID = doc.pages.first?.id {
+                    affectsFirstPage = metadataURL == notebookImagesMetadataURL(documentID: documentID, pageID: firstID)
+                } else {
+                    affectsFirstPage = false
+                }
+            case .pdf:
+                affectsFirstPage = metadataURL == pdfImagesMetadataURL(documentID: documentID, pageIndex: 0)
+            }
+            if affectsFirstPage {
+                scheduleThumbnailRefresh(for: documentID, delay: 1.0, bumpVersion: false)
             }
         }
     }

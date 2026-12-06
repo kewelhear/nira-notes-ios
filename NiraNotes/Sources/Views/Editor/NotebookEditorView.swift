@@ -92,6 +92,7 @@ struct NotebookEditorView: View {
             store.flushPendingDrawingWrites()
             store.updateLastViewedPage(documentID: documentID, pageIndex: canvasController.currentPageIndex)
             store.touchDocument(documentID)
+            store.refreshThumbnailNow(for: documentID, bumpVersion: true)
         }
     }
 

@@ -66,6 +66,9 @@ struct NoteDocument: Identifiable, Codable, Hashable, Sendable {
     var pdfPageCount: Int
     var lastViewedPageIndex: Int
 
+    // Incremented whenever thumbnail.jpg is regenerated so Library cards reload smoothly
+    var thumbnailVersion: Int
+
     var pageCount: Int {
         switch kind {
         case .notebook:
@@ -118,7 +121,8 @@ struct NoteDocument: Identifiable, Codable, Hashable, Sendable {
         pages: [NotebookPage] = [NotebookPage()],
         pdfFileName: String? = nil,
         pdfPageCount: Int = 1,
-        lastViewedPageIndex: Int = 0
+        lastViewedPageIndex: Int = 0,
+        thumbnailVersion: Int = 0
     ) {
         self.id = id
         self.title = title
@@ -137,6 +141,7 @@ struct NoteDocument: Identifiable, Codable, Hashable, Sendable {
         self.pdfFileName = pdfFileName
         self.pdfPageCount = pdfPageCount
         self.lastViewedPageIndex = lastViewedPageIndex
+        self.thumbnailVersion = thumbnailVersion
     }
 
     enum CodingKeys: String, CodingKey {
@@ -157,6 +162,7 @@ struct NoteDocument: Identifiable, Codable, Hashable, Sendable {
         case pdfFileName
         case pdfPageCount
         case lastViewedPageIndex
+        case thumbnailVersion
     }
 
     init(from decoder: Decoder) throws {
@@ -181,5 +187,6 @@ struct NoteDocument: Identifiable, Codable, Hashable, Sendable {
         pdfFileName = try c.decodeIfPresent(String.self, forKey: .pdfFileName)
         pdfPageCount = try c.decodeIfPresent(Int.self, forKey: .pdfPageCount) ?? 1
         lastViewedPageIndex = try c.decodeIfPresent(Int.self, forKey: .lastViewedPageIndex) ?? 0
+        thumbnailVersion = try c.decodeIfPresent(Int.self, forKey: .thumbnailVersion) ?? 0
     }
 }

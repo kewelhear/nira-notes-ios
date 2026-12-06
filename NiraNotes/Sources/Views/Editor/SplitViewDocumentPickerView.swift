@@ -289,26 +289,37 @@ struct SplitViewDocumentPickerView: View {
 
     @ViewBuilder
     private func thumbnail(for doc: NoteDocument) -> some View {
-        switch doc.kind {
-        case .notebook:
-            PaperPreviewView(
-                paperColor: doc.paperColor,
-                paperTemplate: doc.paperTemplate,
-                orientation: doc.pageOrientation,
-                cornerRadius: 6
-            )
-        case .pdf:
-            ZStack {
-                RoundedRectangle(cornerRadius: 6, style: .continuous)
-                    .fill(Color.red.opacity(0.12))
-                Image(systemName: "doc.richtext.fill")
-                    .font(.title3)
-                    .foregroundStyle(.red)
+        if let cached = ThumbnailGenerator.shared.cachedThumbnail(for: doc.id) {
+            Image(uiImage: cached)
+                .resizable()
+                .scaledToFill()
+                .clipShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
+                .overlay(
+                    RoundedRectangle(cornerRadius: 6, style: .continuous)
+                        .strokeBorder(Color.primary.opacity(0.12), lineWidth: 0.75)
+                )
+        } else {
+            switch doc.kind {
+            case .notebook:
+                PaperPreviewView(
+                    paperColor: doc.paperColor,
+                    paperTemplate: doc.paperTemplate,
+                    orientation: doc.pageOrientation,
+                    cornerRadius: 6
+                )
+            case .pdf:
+                ZStack {
+                    RoundedRectangle(cornerRadius: 6, style: .continuous)
+                        .fill(Color.red.opacity(0.12))
+                    Image(systemName: "doc.richtext.fill")
+                        .font(.title3)
+                        .foregroundStyle(.red)
+                }
+                .overlay(
+                    RoundedRectangle(cornerRadius: 6, style: .continuous)
+                        .strokeBorder(Color.red.opacity(0.25), lineWidth: 1)
+                )
             }
-            .overlay(
-                RoundedRectangle(cornerRadius: 6, style: .continuous)
-                    .strokeBorder(Color.red.opacity(0.25), lineWidth: 1)
-            )
         }
     }
 }
