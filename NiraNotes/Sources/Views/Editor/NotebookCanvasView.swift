@@ -58,6 +58,18 @@ final class NiraScrollView: UIScrollView {
     }
 
     override func touchesShouldCancel(in view: UIView) -> Bool {
+        // Keep taps on floating menu buttons and drags on corner resize handles / selected image boxes
+        // from being cancelled by scroll panning, while still allowing smooth finger scroll/zoom on canvases.
+        if view is UIControl {
+            return false
+        }
+        var ancestor: UIView? = view
+        while let current = ancestor {
+            if current is PageImageSelectionHUDView {
+                return false
+            }
+            ancestor = current.superview
+        }
         return true
     }
 

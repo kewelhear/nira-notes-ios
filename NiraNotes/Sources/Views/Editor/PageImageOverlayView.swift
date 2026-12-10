@@ -224,6 +224,7 @@ final class PageImageSelectionHUDView: UIView, UIGestureRecognizerDelegate {
         // Thin modern selection border
         selectionBoxView.backgroundColor = .clear
         selectionBoxView.isHidden = true
+        selectionBoxView.layer.zPosition = 50
         borderLayer.fillColor = UIColor.clear.cgColor
         borderLayer.strokeColor = UIColor.systemBlue.cgColor
         borderLayer.lineWidth = 1.75
@@ -258,6 +259,7 @@ final class PageImageSelectionHUDView: UIView, UIGestureRecognizerDelegate {
             handle.layer.shadowOpacity = 0.22
             handle.layer.shadowRadius = 3
             handle.layer.shadowOffset = CGSize(width: 0, height: 1)
+            handle.layer.zPosition = 100
             handle.tag = corner.rawValue
             handle.isHidden = true
 
@@ -275,6 +277,7 @@ final class PageImageSelectionHUDView: UIView, UIGestureRecognizerDelegate {
         actionBarShadowWrapper.layer.shadowOpacity = 0.18
         actionBarShadowWrapper.layer.shadowRadius = 12
         actionBarShadowWrapper.layer.shadowOffset = CGSize(width: 0, height: 4)
+        actionBarShadowWrapper.layer.zPosition = 200
         actionBarShadowWrapper.isHidden = true
 
         actionBarContainer.layer.cornerRadius = 14
@@ -334,6 +337,7 @@ final class PageImageSelectionHUDView: UIView, UIGestureRecognizerDelegate {
         pasteBarShadowWrapper.layer.shadowOpacity = 0.18
         pasteBarShadowWrapper.layer.shadowRadius = 10
         pasteBarShadowWrapper.layer.shadowOffset = CGSize(width: 0, height: 3)
+        pasteBarShadowWrapper.layer.zPosition = 200
         pasteBarShadowWrapper.isHidden = true
 
         pasteBarContainer.layer.cornerRadius = 14
@@ -405,13 +409,49 @@ final class PageImageSelectionHUDView: UIView, UIGestureRecognizerDelegate {
         return divider
     }
 
+    /// Returns true if `point` (in this HUD's coordinate space) lands on an active
+    /// floating menu pill, corner resize handle, or the selected image frame.
+    func containsInteractivePoint(_ point: CGPoint) -> Bool {
+        if !pasteBarShadowWrapper.isHidden {
+            let pastePt = convert(point, to: pasteBarShadowWrapper)
+            if pasteBarShadowWrapper.bounds.insetBy(dx: -8, dy: -8).contains(pastePt) {
+                return true
+            }
+        }
+
+        guard selectedAttachment != nil else { return false }
+
+        if !actionBarShadowWrapper.isHidden {
+            let barPt = convert(point, to: actionBarShadowWrapper)
+            if actionBarShadowWrapper.bounds.insetBy(dx: -8, dy: -8).contains(barPt) {
+                return true
+            }
+        }
+
+        for handle in cornerHandles.values where !handle.isHidden {
+            let hPt = convert(point, to: handle)
+            if handle.bounds.insetBy(dx: -16, dy: -16).contains(hPt) {
+                return true
+            }
+        }
+
+        if !selectionBoxView.isHidden {
+            let boxPt = convert(point, to: selectionBoxView)
+            if selectionBoxView.bounds.insetBy(dx: -6, dy: -6).contains(boxPt) {
+                return true
+            }
+        }
+
+        return false
+    }
+
     /// Pass-through hit testing: only intercept touches directly on the active selection box,
     /// corner handles, floating action pill, or Paste pill.
     override func hitTest(_ point: CGPoint, with event: UIEvent?) -> UIView? {
         if !pasteBarShadowWrapper.isHidden {
             let pastePt = convert(point, to: pasteBarShadowWrapper)
             if pasteBarShadowWrapper.bounds.insetBy(dx: -4, dy: -4).contains(pastePt) {
-                return pasteBarShadowWrapper.hitTest(pastePt, with: event)
+                return pasteBarShadowWrapper.hitTest(pastePt, with: event) ?? pasteButton
             }
         }
 
@@ -421,7 +461,7 @@ final class PageImageSelectionHUDView: UIView, UIGestureRecognizerDelegate {
         if !actionBarShadowWrapper.isHidden {
             let barPt = convert(point, to: actionBarShadowWrapper)
             if actionBarShadowWrapper.bounds.insetBy(dx: -4, dy: -4).contains(barPt) {
-                return actionBarShadowWrapper.hitTest(barPt, with: event)
+                return actionBarShadowWrapper.hitTest(barPt, with: event) ?? actionBarShadowWrapper
             }
         }
 
@@ -800,6 +840,10 @@ final class PageImageLayerController: NSObject, UIGestureRecognizerDelegate {
     private var loadGeneration: Int = 0
     private var loadTask: Task<Void, Never>?
 
+    private weak var tapGestureRecognizer: UITapGestureRecognizer?
+    private weak var longPressGestureRecognizer: UILongPressGestureRecognizer?
+    private var lastMenuOpenedAt: Date = .distantPast
+
     func attach(
         to hostView: UIView,
         canvasView: PKCanvasView,
@@ -813,6 +857,7 @@ final class PageImageLayerController: NSObject, UIGestureRecognizerDelegate {
         layerParent.insertSubview(canvasLayerView, aboveSubview: backgroundView)
 
         selectionHUDView.translatesAutoresizingMaskIntoConstraints = false
+        selectionHUDView.layer.zPosition = 500
         hostView.addSubview(selectionHUDView)
         NSLayoutConstraint.activate([
             selectionHUDView.topAnchor.constraint(equalTo: hostView.topAnchor),
@@ -820,6 +865,7 @@ final class PageImageLayerController: NSObject, UIGestureRecognizerDelegate {
             selectionHUDView.trailingAnchor.constraint(equalTo: hostView.trailingAnchor),
             selectionHUDView.bottomAnchor.constraint(equalTo: hostView.bottomAnchor)
         ])
+        hostView.bringSubviewToFront(selectionHUDView)
 
         selectionHUDView.onAttachmentTransformed = { [weak self] updated, shouldPersist in
             self?.applyUpdatedAttachment(updated, persist: shouldPersist)
@@ -840,22 +886,27 @@ final class PageImageLayerController: NSObject, UIGestureRecognizerDelegate {
             self?.pasteImage(at: point)
         }
 
-        // Single finger tap on empty page dismisses active selection or Paste pill cleanly
-        let tapGesture = UITapGestureRecognizer(target: self, action: #selector(handleCanvasFingerTap(_:)))
-        tapGesture.allowedTouchTypes = [NSNumber(value: UITouch.TouchType.direct.rawValue)]
-        tapGesture.cancelsTouchesInView = false
-        tapGesture.delaysTouchesBegan = false
-        tapGesture.delaysTouchesEnded = false
-        tapGesture.delegate = self
-        canvasView.addGestureRecognizer(tapGesture)
-
-        // Finger-only long press (~0.35 s) selects an image (or shows Paste pill on empty page space)
+        // Finger-only long press (~0.35 s) selects an image (or shows Paste pill on empty page space).
+        // Triggers strictly on `.began` so lifting the finger never closes the menu.
         let longPressGesture = UILongPressGestureRecognizer(target: self, action: #selector(handleCanvasLongPress(_:)))
         longPressGesture.allowedTouchTypes = [NSNumber(value: UITouch.TouchType.direct.rawValue)]
         longPressGesture.minimumPressDuration = 0.35
         longPressGesture.cancelsTouchesInView = false
         longPressGesture.delegate = self
         canvasView.addGestureRecognizer(longPressGesture)
+        self.longPressGestureRecognizer = longPressGesture
+
+        // Single finger tap on empty page dismisses active selection or Paste pill cleanly.
+        // Requires longPressGesture to fail so finger lift after a long press NEVER triggers dismissal.
+        let tapGesture = UITapGestureRecognizer(target: self, action: #selector(handleCanvasFingerTap(_:)))
+        tapGesture.allowedTouchTypes = [NSNumber(value: UITouch.TouchType.direct.rawValue)]
+        tapGesture.cancelsTouchesInView = false
+        tapGesture.delaysTouchesBegan = false
+        tapGesture.delaysTouchesEnded = false
+        tapGesture.require(toFail: longPressGesture)
+        tapGesture.delegate = self
+        canvasView.addGestureRecognizer(tapGesture)
+        self.tapGestureRecognizer = tapGesture
     }
 
     func loadPage(
@@ -918,13 +969,18 @@ final class PageImageLayerController: NSObject, UIGestureRecognizerDelegate {
     }
 
     func ensureLayerOrder() {
-        guard let backgroundView, let parent = backgroundView.superview else { return }
-        if canvasLayerView.superview !== parent {
-            parent.insertSubview(canvasLayerView, aboveSubview: backgroundView)
-        } else if let bgIdx = parent.subviews.firstIndex(of: backgroundView),
-                  let layerIdx = parent.subviews.firstIndex(of: canvasLayerView),
-                  layerIdx != bgIdx + 1 {
-            parent.insertSubview(canvasLayerView, aboveSubview: backgroundView)
+        if let backgroundView, let parent = backgroundView.superview {
+            if canvasLayerView.superview !== parent {
+                parent.insertSubview(canvasLayerView, aboveSubview: backgroundView)
+            } else if let bgIdx = parent.subviews.firstIndex(of: backgroundView),
+                      let layerIdx = parent.subviews.firstIndex(of: canvasLayerView),
+                      layerIdx != bgIdx + 1 {
+                parent.insertSubview(canvasLayerView, aboveSubview: backgroundView)
+            }
+        }
+        // Always keep selection HUD (4 corner handles + floating Copy/Cut/Duplicate/Delete/Paste menus) topmost
+        if let hostView, selectionHUDView.superview === hostView {
+            hostView.bringSubviewToFront(selectionHUDView)
         }
     }
 
@@ -939,7 +995,10 @@ final class PageImageLayerController: NSObject, UIGestureRecognizerDelegate {
         loadTask = nil
     }
 
-    func deselect() {
+    func deselect(force: Bool = false) {
+        if !force {
+            guard Date().timeIntervalSince(lastMenuOpenedAt) > 0.4 else { return }
+        }
         selectionHUDView.hidePasteMenu()
         selectAttachment(nil)
     }
@@ -1001,6 +1060,12 @@ final class PageImageLayerController: NSObject, UIGestureRecognizerDelegate {
     }
 
     private func selectAttachment(_ id: UUID?) {
+        if id != nil {
+            lastMenuOpenedAt = Date()
+            if let hostView, selectionHUDView.superview === hostView {
+                hostView.bringSubviewToFront(selectionHUDView)
+            }
+        }
         guard selectedAttachmentID != id else { return }
         selectedAttachmentID = id
         selectionHUDView.update(
@@ -1191,6 +1256,16 @@ final class PageImageLayerController: NSObject, UIGestureRecognizerDelegate {
 
     @objc private func handleCanvasFingerTap(_ gesture: UITapGestureRecognizer) {
         guard gesture.state == .ended else { return }
+        // Guard against finger lift from a long-press immediately dismissing the newly opened menu
+        guard Date().timeIntervalSince(lastMenuOpenedAt) > 0.4 else { return }
+        guard selectedAttachmentID != nil || selectionHUDView.isPasteMenuVisible else { return }
+
+        // Never dismiss if the tap landed on any floating menu button, Paste button, corner handle, or selected image
+        let ptInHUD = gesture.location(in: selectionHUDView)
+        if selectionHUDView.containsInteractivePoint(ptInHUD) {
+            return
+        }
+
         if selectionHUDView.isPasteMenuVisible {
             selectionHUDView.hidePasteMenu()
         }
@@ -1200,17 +1275,27 @@ final class PageImageLayerController: NSObject, UIGestureRecognizerDelegate {
     }
 
     @objc private func handleCanvasLongPress(_ gesture: UILongPressGestureRecognizer) {
+        // Strictly open on `.began` ONLY; `.ended` / `.cancelled` on finger release must NEVER dismiss selection or menu.
         guard gesture.state == .began, let hostView else { return }
         let canvasPt = gesture.location(in: hostView)
 
         if let hit = hitTestAttachment(at: canvasPt) {
             selectionHUDView.hidePasteMenu()
+            lastMenuOpenedAt = Date()
+            hostView.bringSubviewToFront(selectionHUDView)
             let haptic = UIImpactFeedbackGenerator(style: .light)
             haptic.impactOccurred()
             selectAttachment(hit.id)
         } else {
+            // Do not dismiss if user long-pressed directly on an already visible menu button
+            let ptInHUD = gesture.location(in: selectionHUDView)
+            if selectionHUDView.containsInteractivePoint(ptInHUD) {
+                return
+            }
             selectAttachment(nil)
             if PageImageClipboard.shared.hasPasteableImage {
+                lastMenuOpenedAt = Date()
+                hostView.bringSubviewToFront(selectionHUDView)
                 let haptic = UIImpactFeedbackGenerator(style: .light)
                 haptic.impactOccurred()
                 selectionHUDView.showPasteMenu(at: canvasPt, pageCanvasSize: pageCanvasSize)
@@ -1236,8 +1321,29 @@ final class PageImageLayerController: NSObject, UIGestureRecognizerDelegate {
 
     func gestureRecognizer(
         _ gestureRecognizer: UIGestureRecognizer,
+        shouldReceive touch: UITouch
+    ) -> Bool {
+        // Never allow background dismiss tap to receive touches landing on floating menu buttons,
+        // the Paste pill, corner resize handles, or the selected image body.
+        if gestureRecognizer === tapGestureRecognizer {
+            let ptInHUD = touch.location(in: selectionHUDView)
+            if selectionHUDView.containsInteractivePoint(ptInHUD) {
+                return false
+            }
+        }
+        return true
+    }
+
+    func gestureRecognizer(
+        _ gestureRecognizer: UIGestureRecognizer,
         shouldRecognizeSimultaneouslyWith otherGestureRecognizer: UIGestureRecognizer
     ) -> Bool {
-        true
+        // NEVER let background tap recognize simultaneously with long press;
+        // honors `tapGesture.require(toFail: longPressGesture)` so finger lift cannot dismiss the menu.
+        if (gestureRecognizer === tapGestureRecognizer && otherGestureRecognizer === longPressGestureRecognizer)
+            || (gestureRecognizer === longPressGestureRecognizer && otherGestureRecognizer === tapGestureRecognizer) {
+            return false
+        }
+        return true
     }
 }
