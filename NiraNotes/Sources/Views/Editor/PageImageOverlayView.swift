@@ -1,8 +1,44 @@
 import PencilKit
 import UIKit
 
-/// Passive layer placed inside `PKCanvasView` directly above the paper/PDF background and below PencilKit ink.
-/// Displays all persisted `PageImageAttachment` items in exact canonical page coordinates scaled by `zoomScale`.
+/// Shared in-app + system clipboard helper for copying, cutting, and pasting images across pages and documents.
+@MainActor
+final class PageImageClipboard {
+    static let shared = PageImageClipboard()
+
+    private(set) var image: UIImage?
+    private(set) var preferredCanvasSize: CGSize?
+
+    private init() {}
+
+    func copy(image: UIImage, preferredCanvasSize: CGSize? = nil) {
+        self.image = image
+        self.preferredCanvasSize = preferredCanvasSize
+        UIPasteboard.general.image = image
+    }
+
+    func pasteablePayload() -> (image: UIImage, preferredCanvasSize: CGSize?)? {
+        if let systemImage = UIPasteboard.general.image {
+            if let inApp = image,
+               inApp.size == systemImage.size,
+               let preferredCanvasSize {
+                return (inApp, preferredCanvasSize)
+            }
+            return (systemImage, nil)
+        }
+        if let inApp = image {
+            return (inApp, preferredCanvasSize)
+        }
+        return nil
+    }
+
+    var hasPasteableImage: Bool {
+        image != nil || UIPasteboard.general.hasImages
+    }
+}
+
+/// Passive layer placed inside `PageSlotView` directly above the paper/PDF background and below PencilKit ink.
+/// Displays all persisted `PageImageAttachment` items cleanly with zero borders or chrome when unselected.
 final class PageImageCanvasLayerView: UIView {
     private var itemViews: [UUID: UIImageView] = [:]
     private var imageCache: [String: UIImage] = [:]
@@ -104,6 +140,10 @@ final class PageImageCanvasLayerView: UIView {
         imageCache[fileName] = image
     }
 
+    func cachedImage(for fileName: String) -> UIImage? {
+        imageCache[fileName]
+    }
+
     private func applyGeometry(attachment: PageImageAttachment, to imageView: UIImageView, zoomScale: CGFloat) {
         imageView.transform = .identity
         imageView.bounds = CGRect(
@@ -120,8 +160,9 @@ final class PageImageCanvasLayerView: UIView {
     }
 }
 
-/// Interactive selection frame, corner resize handles, rotate handle, and floating action pill
-/// overlaid in screen space above `PKCanvasView` with passthrough hit-testing so drawing is never blocked.
+/// Clean iPadOS-style selection frame, 4 corner resize handles, floating action menu
+/// (Kopyala / Kes / Çoğalt / Sil), and empty-page "Yapıştır" pill overlaid above `PKCanvasView`
+/// with full pass-through hit-testing so drawing and scrolling are never blocked.
 final class PageImageSelectionHUDView: UIView, UIGestureRecognizerDelegate {
     private enum CornerHandle: Int, CaseIterable {
         case topLeft = 0
@@ -131,34 +172,40 @@ final class PageImageSelectionHUDView: UIView, UIGestureRecognizerDelegate {
     }
 
     var onAttachmentTransformed: ((PageImageAttachment, Bool) -> Void)?
-    var onRotate90: ((UUID) -> Void)?
-    var onBringToFront: ((UUID) -> Void)?
+    var onCopy: ((UUID) -> Void)?
+    var onCut: ((UUID) -> Void)?
+    var onDuplicate: ((UUID) -> Void)?
     var onDelete: ((UUID) -> Void)?
-    var onDone: (() -> Void)?
+    var onPasteAtPoint: ((CGPoint) -> Void)?
 
     private weak var canvasView: PKCanvasView?
     private var selectedAttachment: PageImageAttachment?
     private var pageCanvasSize: CGSize = PageOrientation.portrait.pageSize
+    private var pendingPastePoint: CGPoint?
 
-    // Visual elements
+    // Selection visual elements
     private let selectionBoxView = UIView()
     private let borderLayer = CAShapeLayer()
     private var cornerHandles: [CornerHandle: UIView] = [:]
-    private let rotateStemLayer = CAShapeLayer()
-    private let rotateHandleView = UIView()
-    private let actionBarContainer = UIVisualEffectView(effect: UIBlurEffect(style: .systemChromeMaterial))
+
+    // Floating iPadOS-style action pill (Kopyala | Kes | Çoğalt | Sil)
+    private let actionBarShadowWrapper = UIView()
+    private let actionBarContainer = UIVisualEffectView(effect: UIBlurEffect(style: .systemMaterial))
     private let actionStack = UIStackView()
+
+    // Floating iPadOS-style empty-page Paste pill ("Yapıştır")
+    private let pasteBarShadowWrapper = UIView()
+    private let pasteBarContainer = UIVisualEffectView(effect: UIBlurEffect(style: .systemMaterial))
+    private let pasteButton = UIButton(type: .system)
 
     // Drag tracking state
     private var dragStartAttachment: PageImageAttachment?
     private var dragStartCanvasPoint: CGPoint = .zero
     private var dragStartCornerDistance: CGFloat = 1.0
-    private var dragStartAngle: CGFloat = 0
     private var pinchStartAttachment: PageImageAttachment?
     private var rotationStartAttachment: PageImageAttachment?
 
-    private let handleSize: CGFloat = 24
-    private let rotateHandleOffset: CGFloat = 34
+    private let handleSize: CGFloat = 20
 
     override init(frame: CGRect) {
         super.init(frame: frame)
@@ -174,13 +221,12 @@ final class PageImageSelectionHUDView: UIView, UIGestureRecognizerDelegate {
         backgroundColor = .clear
         clipsToBounds = false
 
-        // Selection box (rotated in screen coordinates)
-        selectionBoxView.backgroundColor = UIColor.clear
+        // Thin modern selection border
+        selectionBoxView.backgroundColor = .clear
         selectionBoxView.isHidden = true
         borderLayer.fillColor = UIColor.clear.cgColor
         borderLayer.strokeColor = UIColor.systemBlue.cgColor
-        borderLayer.lineWidth = 2.0
-        borderLayer.lineDashPattern = [6, 4]
+        borderLayer.lineWidth = 1.75
         selectionBoxView.layer.addSublayer(borderLayer)
         addSubview(selectionBoxView)
 
@@ -201,19 +247,13 @@ final class PageImageSelectionHUDView: UIView, UIGestureRecognizerDelegate {
         bodyRotate.delegate = self
         selectionBoxView.addGestureRecognizer(bodyRotate)
 
-        // Rotate stem line
-        rotateStemLayer.strokeColor = UIColor.systemBlue.cgColor
-        rotateStemLayer.lineWidth = 1.8
-        rotateStemLayer.isHidden = true
-        layer.addSublayer(rotateStemLayer)
-
-        // 4 corner resize handles (placed in HUD coordinates for constant crisp size at any zoom)
+        // 4 clean corner resize handles
         for corner in CornerHandle.allCases {
             let handle = UIView(frame: CGRect(x: 0, y: 0, width: handleSize, height: handleSize))
             handle.backgroundColor = .white
             handle.layer.cornerRadius = handleSize * 0.5
             handle.layer.borderColor = UIColor.systemBlue.cgColor
-            handle.layer.borderWidth = 2.5
+            handle.layer.borderWidth = 2.0
             handle.layer.shadowColor = UIColor.black.cgColor
             handle.layer.shadowOpacity = 0.22
             handle.layer.shadowRadius = 3
@@ -229,120 +269,166 @@ final class PageImageSelectionHUDView: UIView, UIGestureRecognizerDelegate {
             cornerHandles[corner] = handle
         }
 
-        // Rotate handle knob
-        rotateHandleView.frame = CGRect(x: 0, y: 0, width: 28, height: 28)
-        rotateHandleView.backgroundColor = UIColor.systemBlue
-        rotateHandleView.layer.cornerRadius = 14
-        rotateHandleView.layer.borderColor = UIColor.white.cgColor
-        rotateHandleView.layer.borderWidth = 2.0
-        rotateHandleView.layer.shadowColor = UIColor.black.cgColor
-        rotateHandleView.layer.shadowOpacity = 0.25
-        rotateHandleView.layer.shadowRadius = 4
-        rotateHandleView.layer.shadowOffset = CGSize(width: 0, height: 1)
-        rotateHandleView.isHidden = true
+        // Floating iPadOS action menu pill (Kopyala | Kes | Çoğalt | Sil)
+        actionBarShadowWrapper.backgroundColor = .clear
+        actionBarShadowWrapper.layer.shadowColor = UIColor.black.cgColor
+        actionBarShadowWrapper.layer.shadowOpacity = 0.18
+        actionBarShadowWrapper.layer.shadowRadius = 12
+        actionBarShadowWrapper.layer.shadowOffset = CGSize(width: 0, height: 4)
+        actionBarShadowWrapper.isHidden = true
 
-        let rotateIcon = UIImageView(image: UIImage(systemName: "arrow.clockwise"))
-        rotateIcon.tintColor = .white
-        rotateIcon.contentMode = .scaleAspectFit
-        rotateIcon.frame = CGRect(x: 6, y: 6, width: 16, height: 16)
-        rotateHandleView.addSubview(rotateIcon)
-
-        let rotatePan = UIPanGestureRecognizer(target: self, action: #selector(handleRotateKnobPan(_:)))
-        rotatePan.maximumNumberOfTouches = 1
-        rotateHandleView.addGestureRecognizer(rotatePan)
-        addSubview(rotateHandleView)
-
-        // Floating action bar (Rotate 90°, Bring to Front, Delete, Done)
-        actionBarContainer.layer.cornerRadius = 18
+        actionBarContainer.layer.cornerRadius = 14
         actionBarContainer.clipsToBounds = true
         actionBarContainer.layer.borderColor = UIColor.separator.withAlphaComponent(0.35).cgColor
         actionBarContainer.layer.borderWidth = 0.5
-        actionBarContainer.isHidden = true
+        actionBarContainer.translatesAutoresizingMaskIntoConstraints = false
+        actionBarShadowWrapper.addSubview(actionBarContainer)
+        NSLayoutConstraint.activate([
+            actionBarContainer.topAnchor.constraint(equalTo: actionBarShadowWrapper.topAnchor),
+            actionBarContainer.bottomAnchor.constraint(equalTo: actionBarShadowWrapper.bottomAnchor),
+            actionBarContainer.leadingAnchor.constraint(equalTo: actionBarShadowWrapper.leadingAnchor),
+            actionBarContainer.trailingAnchor.constraint(equalTo: actionBarShadowWrapper.trailingAnchor)
+        ])
 
         actionStack.axis = .horizontal
-        actionStack.spacing = 4
+        actionStack.spacing = 0
         actionStack.alignment = .center
         actionStack.translatesAutoresizingMaskIntoConstraints = false
         actionBarContainer.contentView.addSubview(actionStack)
         NSLayoutConstraint.activate([
-            actionStack.topAnchor.constraint(equalTo: actionBarContainer.contentView.topAnchor, constant: 4),
-            actionStack.bottomAnchor.constraint(equalTo: actionBarContainer.contentView.bottomAnchor, constant: -4),
-            actionStack.leadingAnchor.constraint(equalTo: actionBarContainer.contentView.leadingAnchor, constant: 8),
-            actionStack.trailingAnchor.constraint(equalTo: actionBarContainer.contentView.trailingAnchor, constant: -8)
+            actionStack.topAnchor.constraint(equalTo: actionBarContainer.contentView.topAnchor, constant: 2),
+            actionStack.bottomAnchor.constraint(equalTo: actionBarContainer.contentView.bottomAnchor, constant: -2),
+            actionStack.leadingAnchor.constraint(equalTo: actionBarContainer.contentView.leadingAnchor, constant: 4),
+            actionStack.trailingAnchor.constraint(equalTo: actionBarContainer.contentView.trailingAnchor, constant: -4)
         ])
 
-        actionStack.addArrangedSubview(makeActionButton(
-            systemImage: "rotate.right",
+        actionStack.addArrangedSubview(makeMenuActionButton(
+            title: "Kopyala",
             tint: .label,
-            accessibilityLabel: "90° Döndür",
-            action: #selector(didTapRotate90)
+            action: #selector(didTapCopy)
         ))
-        actionStack.addArrangedSubview(makeActionButton(
-            systemImage: "square.2.layers.3d.top.filled",
+        actionStack.addArrangedSubview(makeVerticalDivider())
+        actionStack.addArrangedSubview(makeMenuActionButton(
+            title: "Kes",
             tint: .label,
-            accessibilityLabel: "Öne Getir",
-            action: #selector(didTapBringToFront)
+            action: #selector(didTapCut)
         ))
-        actionStack.addArrangedSubview(makeActionButton(
-            systemImage: "trash",
+        actionStack.addArrangedSubview(makeVerticalDivider())
+        actionStack.addArrangedSubview(makeMenuActionButton(
+            title: "Çoğalt",
+            tint: .label,
+            action: #selector(didTapDuplicate)
+        ))
+        actionStack.addArrangedSubview(makeVerticalDivider())
+        actionStack.addArrangedSubview(makeMenuActionButton(
+            title: "Sil",
             tint: .systemRed,
-            accessibilityLabel: "Görseli Sil",
             action: #selector(didTapDelete)
         ))
-        actionStack.addArrangedSubview(makeActionButton(
-            systemImage: "checkmark.circle.fill",
-            tint: .systemBlue,
-            accessibilityLabel: "Bitti",
-            action: #selector(didTapDone)
-        ))
 
-        addSubview(actionBarContainer)
+        addSubview(actionBarShadowWrapper)
+
+        // Floating empty-page Paste menu pill ("Yapıştır")
+        pasteBarShadowWrapper.backgroundColor = .clear
+        pasteBarShadowWrapper.layer.shadowColor = UIColor.black.cgColor
+        pasteBarShadowWrapper.layer.shadowOpacity = 0.18
+        pasteBarShadowWrapper.layer.shadowRadius = 10
+        pasteBarShadowWrapper.layer.shadowOffset = CGSize(width: 0, height: 3)
+        pasteBarShadowWrapper.isHidden = true
+
+        pasteBarContainer.layer.cornerRadius = 14
+        pasteBarContainer.clipsToBounds = true
+        pasteBarContainer.layer.borderColor = UIColor.separator.withAlphaComponent(0.35).cgColor
+        pasteBarContainer.layer.borderWidth = 0.5
+        pasteBarContainer.translatesAutoresizingMaskIntoConstraints = false
+        pasteBarShadowWrapper.addSubview(pasteBarContainer)
+        NSLayoutConstraint.activate([
+            pasteBarContainer.topAnchor.constraint(equalTo: pasteBarShadowWrapper.topAnchor),
+            pasteBarContainer.bottomAnchor.constraint(equalTo: pasteBarShadowWrapper.bottomAnchor),
+            pasteBarContainer.leadingAnchor.constraint(equalTo: pasteBarShadowWrapper.leadingAnchor),
+            pasteBarContainer.trailingAnchor.constraint(equalTo: pasteBarShadowWrapper.trailingAnchor)
+        ])
+
+        var pasteConfig = UIButton.Configuration.plain()
+        pasteConfig.title = "Yapıştır"
+        pasteConfig.image = UIImage(systemName: "doc.on.clipboard")
+        pasteConfig.imagePadding = 6
+        pasteConfig.baseForegroundColor = .label
+        pasteConfig.contentInsets = NSDirectionalEdgeInsets(top: 8, leading: 14, bottom: 8, trailing: 14)
+        pasteConfig.titleTextAttributesTransformer = UIConfigurationTextAttributesTransformer { incoming in
+            var out = incoming
+            out.font = UIFont.systemFont(ofSize: 13.5, weight: .semibold)
+            return out
+        }
+        pasteButton.configuration = pasteConfig
+        pasteButton.translatesAutoresizingMaskIntoConstraints = false
+        pasteButton.addTarget(self, action: #selector(didTapPaste), for: .touchUpInside)
+        pasteBarContainer.contentView.addSubview(pasteButton)
+        NSLayoutConstraint.activate([
+            pasteButton.topAnchor.constraint(equalTo: pasteBarContainer.contentView.topAnchor),
+            pasteButton.bottomAnchor.constraint(equalTo: pasteBarContainer.contentView.bottomAnchor),
+            pasteButton.leadingAnchor.constraint(equalTo: pasteBarContainer.contentView.leadingAnchor),
+            pasteButton.trailingAnchor.constraint(equalTo: pasteBarContainer.contentView.trailingAnchor)
+        ])
+
+        addSubview(pasteBarShadowWrapper)
     }
 
-    private func makeActionButton(
-        systemImage: String,
+    private func makeMenuActionButton(
+        title: String,
         tint: UIColor,
-        accessibilityLabel: String,
         action: Selector
     ) -> UIButton {
         let btn = UIButton(type: .system)
-        let config = UIImage.SymbolConfiguration(pointSize: 15, weight: .semibold)
-        btn.setImage(UIImage(systemName: systemImage, withConfiguration: config), for: .normal)
-        btn.tintColor = tint
-        btn.accessibilityLabel = accessibilityLabel
-        btn.translatesAutoresizingMaskIntoConstraints = false
-        NSLayoutConstraint.activate([
-            btn.widthAnchor.constraint(equalToConstant: 32),
-            btn.heightAnchor.constraint(equalToConstant: 28)
-        ])
+        var config = UIButton.Configuration.plain()
+        config.title = title
+        config.baseForegroundColor = tint
+        config.contentInsets = NSDirectionalEdgeInsets(top: 7, leading: 12, bottom: 7, trailing: 12)
+        config.titleTextAttributesTransformer = UIConfigurationTextAttributesTransformer { incoming in
+            var out = incoming
+            out.font = UIFont.systemFont(ofSize: 13.5, weight: .semibold)
+            return out
+        }
+        btn.configuration = config
         btn.addTarget(self, action: action, for: .touchUpInside)
         return btn
     }
 
-    /// Pass-through hit testing: only intercept touches directly on the active selection box, handles, or action bar.
+    private func makeVerticalDivider() -> UIView {
+        let divider = UIView()
+        divider.backgroundColor = UIColor.separator.withAlphaComponent(0.35)
+        divider.translatesAutoresizingMaskIntoConstraints = false
+        NSLayoutConstraint.activate([
+            divider.widthAnchor.constraint(equalToConstant: 0.75),
+            divider.heightAnchor.constraint(equalToConstant: 18)
+        ])
+        return divider
+    }
+
+    /// Pass-through hit testing: only intercept touches directly on the active selection box,
+    /// corner handles, floating action pill, or Paste pill.
     override func hitTest(_ point: CGPoint, with event: UIEvent?) -> UIView? {
+        if !pasteBarShadowWrapper.isHidden {
+            let pastePt = convert(point, to: pasteBarShadowWrapper)
+            if pasteBarShadowWrapper.bounds.insetBy(dx: -4, dy: -4).contains(pastePt) {
+                return pasteBarShadowWrapper.hitTest(pastePt, with: event)
+            }
+        }
+
         guard selectedAttachment != nil else { return nil }
 
         // Action bar always takes top hit priority
-        if !actionBarContainer.isHidden {
-            let barPt = convert(point, to: actionBarContainer)
-            if actionBarContainer.bounds.insetBy(dx: -4, dy: -4).contains(barPt) {
-                return actionBarContainer.hitTest(barPt, with: event)
+        if !actionBarShadowWrapper.isHidden {
+            let barPt = convert(point, to: actionBarShadowWrapper)
+            if actionBarShadowWrapper.bounds.insetBy(dx: -4, dy: -4).contains(barPt) {
+                return actionBarShadowWrapper.hitTest(barPt, with: event)
             }
         }
 
-        // Rotate handle
-        if !rotateHandleView.isHidden {
-            let rotPt = convert(point, to: rotateHandleView)
-            if rotateHandleView.bounds.insetBy(dx: -12, dy: -12).contains(rotPt) {
-                return rotateHandleView
-            }
-        }
-
-        // Corner resize handles
+        // Corner resize handles with generous touch target
         for handle in cornerHandles.values where !handle.isHidden {
             let hPt = convert(point, to: handle)
-            if handle.bounds.insetBy(dx: -12, dy: -12).contains(hPt) {
+            if handle.bounds.insetBy(dx: -14, dy: -14).contains(hPt) {
                 return handle
             }
         }
@@ -371,15 +457,51 @@ final class PageImageSelectionHUDView: UIView, UIGestureRecognizerDelegate {
         self.selectedAttachment = selectedAttachment
         self.canvasView = canvasView
         self.pageCanvasSize = pageCanvasSize
+        if selectedAttachment != nil {
+            hidePasteMenu()
+        }
         syncOverlayPositions()
+    }
+
+    func showPasteMenu(at canvasPoint: CGPoint, pageCanvasSize: CGSize) {
+        self.pageCanvasSize = pageCanvasSize
+        self.pendingPastePoint = canvasPoint
+
+        let fitted = pasteBarShadowWrapper.systemLayoutSizeFitting(UIView.layoutFittingCompressedSize)
+        let pillSize = CGSize(width: max(fitted.width, 106), height: max(fitted.height, 36))
+
+        let minX = pillSize.width * 0.5 + 10
+        let maxX = max(bounds.width - pillSize.width * 0.5 - 10, minX)
+        let clampedX = min(max(canvasPoint.x, minX), maxX)
+        var pillY = canvasPoint.y - 34
+        if pillY < 26 {
+            pillY = min(canvasPoint.y + 34, max(bounds.height - 26, 26))
+        }
+
+        pasteBarShadowWrapper.bounds = CGRect(origin: .zero, size: pillSize)
+        pasteBarShadowWrapper.center = CGPoint(x: clampedX, y: pillY)
+        pasteBarShadowWrapper.isHidden = false
+        pasteBarShadowWrapper.alpha = 0
+        pasteBarShadowWrapper.transform = CGAffineTransform(scaleX: 0.92, y: 0.92)
+        UIView.animate(withDuration: 0.16, delay: 0, options: [.curveEaseOut]) {
+            self.pasteBarShadowWrapper.alpha = 1
+            self.pasteBarShadowWrapper.transform = .identity
+        }
+    }
+
+    func hidePasteMenu() {
+        pendingPastePoint = nil
+        pasteBarShadowWrapper.isHidden = true
+    }
+
+    var isPasteMenuVisible: Bool {
+        !pasteBarShadowWrapper.isHidden
     }
 
     func syncOverlayPositions() {
         guard let attachment = selectedAttachment else {
             selectionBoxView.isHidden = true
-            rotateHandleView.isHidden = true
-            rotateStemLayer.isHidden = true
-            actionBarContainer.isHidden = true
+            actionBarShadowWrapper.isHidden = true
             for handle in cornerHandles.values { handle.isHidden = true }
             return
         }
@@ -428,29 +550,15 @@ final class PageImageSelectionHUDView: UIView, UIGestureRecognizerDelegate {
             }
         }
 
-        // Rotate handle perched above the top center edge
-        let topMid = transformedPoint(dx: 0, dy: -halfH)
-        let rotateCenter = transformedPoint(dx: 0, dy: -(halfH + rotateHandleOffset))
-        rotateHandleView.isHidden = false
-        rotateHandleView.center = rotateCenter
+        // Position clean floating iPadOS menu pill above (or below if near top edge) the selection
+        let fitted = actionBarShadowWrapper.systemLayoutSizeFitting(UIView.layoutFittingCompressedSize)
+        let barSize = CGSize(width: max(fitted.width, 250), height: max(fitted.height, 36))
 
-        CATransaction.begin()
-        CATransaction.setDisableActions(true)
-        let stem = UIBezierPath()
-        stem.move(to: topMid)
-        stem.addLine(to: rotateCenter)
-        rotateStemLayer.path = stem.cgPath
-        rotateStemLayer.isHidden = false
-        CATransaction.commit()
-
-        // Position floating action pill above (or below if near top edge) the bounding box
-        let barSize = CGSize(width: 162, height: 36)
         let minY = min(
             cornerCoords[.topLeft]!.y,
             cornerCoords[.topRight]!.y,
             cornerCoords[.bottomLeft]!.y,
-            cornerCoords[.bottomRight]!.y,
-            rotateCenter.y
+            cornerCoords[.bottomRight]!.y
         )
         let maxY = max(
             cornerCoords[.topLeft]!.y,
@@ -461,12 +569,15 @@ final class PageImageSelectionHUDView: UIView, UIGestureRecognizerDelegate {
 
         var barY = minY - 30
         if barY < 28 {
-            barY = min(maxY + 34, bounds.height - 28)
+            barY = min(maxY + 32, max(bounds.height - 28, 28))
         }
-        let barX = min(max(centerInHUD.x, barSize.width * 0.5 + 10), max(bounds.width - barSize.width * 0.5 - 10, barSize.width * 0.5 + 10))
-        actionBarContainer.isHidden = false
-        actionBarContainer.bounds = CGRect(origin: .zero, size: barSize)
-        actionBarContainer.center = CGPoint(x: barX, y: barY)
+        let minX = barSize.width * 0.5 + 10
+        let maxX = max(bounds.width - barSize.width * 0.5 - 10, minX)
+        let barX = min(max(centerInHUD.x, minX), maxX)
+
+        actionBarShadowWrapper.isHidden = false
+        actionBarShadowWrapper.bounds = CGRect(origin: .zero, size: barSize)
+        actionBarShadowWrapper.center = CGPoint(x: barX, y: barY)
     }
 
     // MARK: - Gestures
@@ -560,37 +671,6 @@ final class PageImageSelectionHUDView: UIView, UIGestureRecognizerDelegate {
         }
     }
 
-    @objc private func handleRotateKnobPan(_ gesture: UIPanGestureRecognizer) {
-        guard var current = selectedAttachment else { return }
-        let canvasPt = gesture.location(in: self)
-
-        let angleFromCenter = atan2(canvasPt.y - current.centerY, canvasPt.x - current.centerX)
-
-        switch gesture.state {
-        case .began:
-            dragStartAttachment = current
-            dragStartAngle = angleFromCenter
-
-        case .changed:
-            guard let start = dragStartAttachment else { return }
-            var newAngle = start.rotationRadians + (angleFromCenter - dragStartAngle)
-            newAngle = snapCardinalAngleIfClose(newAngle)
-            current.rotationRadians = newAngle
-            selectedAttachment = current
-            syncOverlayPositions()
-            onAttachmentTransformed?(current, false)
-
-        case .ended, .cancelled:
-            if let final = selectedAttachment {
-                onAttachmentTransformed?(final, true)
-            }
-            dragStartAttachment = nil
-
-        default:
-            break
-        }
-    }
-
     @objc private func handleBodyPinch(_ gesture: UIPinchGestureRecognizer) {
         guard var current = selectedAttachment else { return }
         switch gesture.state {
@@ -638,16 +718,21 @@ final class PageImageSelectionHUDView: UIView, UIGestureRecognizerDelegate {
         }
     }
 
-    // MARK: - Action Bar Targets
+    // MARK: - Floating Menu Actions
 
-    @objc private func didTapRotate90() {
+    @objc private func didTapCopy() {
         guard let id = selectedAttachment?.id else { return }
-        onRotate90?(id)
+        onCopy?(id)
     }
 
-    @objc private func didTapBringToFront() {
+    @objc private func didTapCut() {
         guard let id = selectedAttachment?.id else { return }
-        onBringToFront?(id)
+        onCut?(id)
+    }
+
+    @objc private func didTapDuplicate() {
+        guard let id = selectedAttachment?.id else { return }
+        onDuplicate?(id)
     }
 
     @objc private func didTapDelete() {
@@ -655,8 +740,10 @@ final class PageImageSelectionHUDView: UIView, UIGestureRecognizerDelegate {
         onDelete?(id)
     }
 
-    @objc private func didTapDone() {
-        onDone?()
+    @objc private func didTapPaste() {
+        guard let pt = pendingPastePoint else { return }
+        hidePasteMenu()
+        onPasteAtPoint?(pt)
     }
 
     // MARK: - Helpers
@@ -691,8 +778,8 @@ final class PageImageSelectionHUDView: UIView, UIGestureRecognizerDelegate {
     }
 }
 
-/// Shared coordinator managing page image loading, placement, finger tap/long-press selection,
-/// drag/resize/rotate/delete persistence, and zoom synchronization for both Notebook and PDF editors.
+/// Shared coordinator managing page image loading, placement, clean long-press (~0.35s) selection,
+/// floating Copy/Cut/Duplicate/Delete menu, empty-page Paste menu, and persistence for Notebook & PDF editors.
 @MainActor
 final class PageImageLayerController: NSObject, UIGestureRecognizerDelegate {
     let canvasLayerView = PageImageCanvasLayerView()
@@ -737,20 +824,23 @@ final class PageImageLayerController: NSObject, UIGestureRecognizerDelegate {
         selectionHUDView.onAttachmentTransformed = { [weak self] updated, shouldPersist in
             self?.applyUpdatedAttachment(updated, persist: shouldPersist)
         }
-        selectionHUDView.onRotate90 = { [weak self] id in
-            self?.rotateAttachmentBy90(id: id)
+        selectionHUDView.onCopy = { [weak self] id in
+            self?.copyAttachment(id: id)
         }
-        selectionHUDView.onBringToFront = { [weak self] id in
-            self?.bringAttachmentToFront(id: id)
+        selectionHUDView.onCut = { [weak self] id in
+            self?.cutAttachment(id: id)
+        }
+        selectionHUDView.onDuplicate = { [weak self] id in
+            self?.duplicateAttachment(id: id)
         }
         selectionHUDView.onDelete = { [weak self] id in
             self?.deleteAttachment(id: id)
         }
-        selectionHUDView.onDone = { [weak self] in
-            self?.selectAttachment(nil)
+        selectionHUDView.onPasteAtPoint = { [weak self] point in
+            self?.pasteImage(at: point)
         }
 
-        // Finger-only tap gesture on canvasView to select/deselect placed images without blocking Apple Pencil
+        // Single finger tap on empty page dismisses active selection or Paste pill cleanly
         let tapGesture = UITapGestureRecognizer(target: self, action: #selector(handleCanvasFingerTap(_:)))
         tapGesture.allowedTouchTypes = [NSNumber(value: UITouch.TouchType.direct.rawValue)]
         tapGesture.cancelsTouchesInView = false
@@ -759,10 +849,10 @@ final class PageImageLayerController: NSObject, UIGestureRecognizerDelegate {
         tapGesture.delegate = self
         canvasView.addGestureRecognizer(tapGesture)
 
-        // Finger-only long press on an image to select and show quick context actions
+        // Finger-only long press (~0.35 s) selects an image (or shows Paste pill on empty page space)
         let longPressGesture = UILongPressGestureRecognizer(target: self, action: #selector(handleCanvasLongPress(_:)))
         longPressGesture.allowedTouchTypes = [NSNumber(value: UITouch.TouchType.direct.rawValue)]
-        longPressGesture.minimumPressDuration = 0.48
+        longPressGesture.minimumPressDuration = 0.35
         longPressGesture.cancelsTouchesInView = false
         longPressGesture.delegate = self
         canvasView.addGestureRecognizer(longPressGesture)
@@ -789,6 +879,7 @@ final class PageImageLayerController: NSObject, UIGestureRecognizerDelegate {
         attachments = []
         ensureLayerOrder()
         canvasLayerView.setAttachments([], imagesDirectoryURL: imagesDirectoryURL, zoomScale: canvasView?.zoomScale ?? 1.0)
+        selectionHUDView.hidePasteMenu()
         selectionHUDView.update(selectedAttachment: nil, canvasView: canvasView, pageCanvasSize: pageCanvasSize)
 
         loadTask = Task { [weak self] in
@@ -849,6 +940,7 @@ final class PageImageLayerController: NSObject, UIGestureRecognizerDelegate {
     }
 
     func deselect() {
+        selectionHUDView.hidePasteMenu()
         selectAttachment(nil)
     }
 
@@ -895,14 +987,13 @@ final class PageImageLayerController: NSObject, UIGestureRecognizerDelegate {
                 imagesDirectoryURL: imagesDirectoryURL,
                 zoomScale: self.canvasView?.zoomScale ?? 1.0
             )
-            // Select the last inserted image immediately so user can move/resize/rotate it right away
             if let last = newlyCreated.last {
                 self.selectAttachment(last.id)
             }
         }
     }
 
-    // MARK: - Selection & Mutations
+    // MARK: - Selection & Copy / Cut / Duplicate / Paste / Delete
 
     private var selectedAttachment: PageImageAttachment? {
         guard let id = selectedAttachmentID else { return nil }
@@ -928,37 +1019,143 @@ final class PageImageLayerController: NSObject, UIGestureRecognizerDelegate {
         }
     }
 
-    private func rotateAttachmentBy90(id: UUID) {
-        guard let idx = attachments.firstIndex(where: { $0.id == id }) else { return }
-        var item = attachments[idx]
-        item.rotationRadians += .pi * 0.5
-        if item.rotationRadians >= .pi * 2 {
-            item.rotationRadians -= .pi * 2
+    private func resolveImage(for attachment: PageImageAttachment) -> UIImage? {
+        if let cached = canvasLayerView.cachedImage(for: attachment.fileName) {
+            return cached
         }
-        attachments[idx] = item
-        canvasLayerView.updateGeometry(for: item, zoomScale: canvasView?.zoomScale ?? 1.0)
-        selectionHUDView.update(
-            selectedAttachment: item,
-            canvasView: canvasView,
-            pageCanvasSize: pageCanvasSize
+        if let dir = imagesDirectoryURL {
+            let url = dir.appendingPathComponent(attachment.fileName)
+            return UIImage(contentsOfFile: url.path)
+        }
+        return nil
+    }
+
+    private func copyAttachment(id: UUID) {
+        guard let item = attachments.first(where: { $0.id == id }),
+              let image = resolveImage(for: item) else { return }
+        PageImageClipboard.shared.copy(
+            image: image,
+            preferredCanvasSize: CGSize(width: item.width, height: item.height)
         )
-        if let metadataURL, let documentID {
-            persistMetadata(to: metadataURL, documentID: documentID)
+        let haptic = UINotificationFeedbackGenerator()
+        haptic.notificationOccurred(.success)
+        selectAttachment(nil)
+    }
+
+    private func cutAttachment(id: UUID) {
+        guard let item = attachments.first(where: { $0.id == id }),
+              let image = resolveImage(for: item) else { return }
+        PageImageClipboard.shared.copy(
+            image: image,
+            preferredCanvasSize: CGSize(width: item.width, height: item.height)
+        )
+        let haptic = UIImpactFeedbackGenerator(style: .light)
+        haptic.impactOccurred()
+        deleteAttachment(id: id)
+    }
+
+    private func duplicateAttachment(id: UUID) {
+        guard let item = attachments.first(where: { $0.id == id }),
+              let image = resolveImage(for: item),
+              let store,
+              let documentID,
+              let metadataURL,
+              let imagesDirectoryURL else {
+            return
+        }
+
+        let currentGen = loadGeneration
+        let targetCanvasSize = pageCanvasSize
+
+        Task { [weak self] in
+            guard let self,
+                  let saved = await store.savePageImageAsset(image, documentID: documentID),
+                  self.loadGeneration == currentGen else {
+                return
+            }
+
+            let nextZ = (self.attachments.map(\.zIndex).max() ?? -1) + 1
+            let marginX = min(item.width * 0.25, 40)
+            let marginY = min(item.height * 0.25, 40)
+            let newCenterX = min(max(item.centerX + 26, marginX), max(targetCanvasSize.width - marginX, marginX))
+            let newCenterY = min(max(item.centerY + 26, marginY), max(targetCanvasSize.height - marginY, marginY))
+
+            let copy = PageImageAttachment(
+                id: UUID(),
+                fileName: saved.fileName,
+                centerX: newCenterX,
+                centerY: newCenterY,
+                width: item.width,
+                height: item.height,
+                rotationRadians: item.rotationRadians,
+                zIndex: nextZ
+            )
+
+            self.canvasLayerView.cacheImage(image, for: saved.fileName)
+            self.attachments.append(copy)
+            self.persistMetadata(to: metadataURL, documentID: documentID)
+            self.ensureLayerOrder()
+            self.canvasLayerView.setAttachments(
+                self.attachments,
+                imagesDirectoryURL: imagesDirectoryURL,
+                zoomScale: self.canvasView?.zoomScale ?? 1.0
+            )
+            self.selectAttachment(copy.id)
         }
     }
 
-    private func bringAttachmentToFront(id: UUID) {
-        guard let idx = attachments.firstIndex(where: { $0.id == id }) else { return }
-        let maxZ = attachments.map(\.zIndex).max() ?? 0
-        attachments[idx].zIndex = maxZ + 1
-        attachments.sort { $0.zIndex < $1.zIndex }
-        canvasLayerView.setAttachments(
-            attachments,
-            imagesDirectoryURL: imagesDirectoryURL,
-            zoomScale: canvasView?.zoomScale ?? 1.0
-        )
-        if let metadataURL, let documentID {
-            persistMetadata(to: metadataURL, documentID: documentID)
+    private func pasteImage(at canvasPoint: CGPoint) {
+        guard let payload = PageImageClipboard.shared.pasteablePayload(),
+              let store,
+              let documentID,
+              let metadataURL,
+              let imagesDirectoryURL else {
+            return
+        }
+
+        let image = payload.image
+        let preferredSize = payload.preferredCanvasSize
+        let currentGen = loadGeneration
+        let targetCanvasSize = pageCanvasSize
+
+        Task { [weak self] in
+            guard let self,
+                  let saved = await store.savePageImageAsset(image, documentID: documentID),
+                  self.loadGeneration == currentGen else {
+                return
+            }
+
+            let nextZ = (self.attachments.map(\.zIndex).max() ?? -1) + 1
+            var placed = PageImageAttachment.makeDefaultPlacement(
+                fileName: saved.fileName,
+                imagePixelSize: saved.pixelSize,
+                canvasSize: targetCanvasSize,
+                offsetIndex: 0,
+                zIndex: nextZ
+            )
+            if let preferredSize, preferredSize.width >= 60, preferredSize.height >= 60 {
+                let maxW = targetCanvasSize.width * 0.92
+                let maxH = targetCanvasSize.height * 0.92
+                let shrink = min(maxW / preferredSize.width, maxH / preferredSize.height, 1.0)
+                placed.width = preferredSize.width * shrink
+                placed.height = preferredSize.height * shrink
+            }
+
+            let marginX = min(placed.width * 0.25, 40)
+            let marginY = min(placed.height * 0.25, 40)
+            placed.centerX = min(max(canvasPoint.x, marginX), max(targetCanvasSize.width - marginX, marginX))
+            placed.centerY = min(max(canvasPoint.y, marginY), max(targetCanvasSize.height - marginY, marginY))
+
+            self.canvasLayerView.cacheImage(image, for: saved.fileName)
+            self.attachments.append(placed)
+            self.persistMetadata(to: metadataURL, documentID: documentID)
+            self.ensureLayerOrder()
+            self.canvasLayerView.setAttachments(
+                self.attachments,
+                imagesDirectoryURL: imagesDirectoryURL,
+                zoomScale: self.canvasView?.zoomScale ?? 1.0
+            )
+            self.selectAttachment(placed.id)
         }
     }
 
@@ -993,12 +1190,11 @@ final class PageImageLayerController: NSObject, UIGestureRecognizerDelegate {
     // MARK: - Hit Testing & Finger Gestures
 
     @objc private func handleCanvasFingerTap(_ gesture: UITapGestureRecognizer) {
-        guard gesture.state == .ended, let hostView else { return }
-        let canvasPt = gesture.location(in: hostView)
-
-        if let hit = hitTestAttachment(at: canvasPt) {
-            selectAttachment(hit.id)
-        } else if selectedAttachmentID != nil {
+        guard gesture.state == .ended else { return }
+        if selectionHUDView.isPasteMenuVisible {
+            selectionHUDView.hidePasteMenu()
+        }
+        if selectedAttachmentID != nil {
             selectAttachment(nil)
         }
     }
@@ -1007,13 +1203,19 @@ final class PageImageLayerController: NSObject, UIGestureRecognizerDelegate {
         guard gesture.state == .began, let hostView else { return }
         let canvasPt = gesture.location(in: hostView)
 
-        guard let hit = hitTestAttachment(at: canvasPt) else { return }
-        selectAttachment(hit.id)
-
-        let haptic = UIImpactFeedbackGenerator(style: .medium)
-        haptic.impactOccurred()
-
-        presentContextActions(for: hit, sourcePointInHost: canvasPt, hostView: hostView)
+        if let hit = hitTestAttachment(at: canvasPt) {
+            selectionHUDView.hidePasteMenu()
+            let haptic = UIImpactFeedbackGenerator(style: .light)
+            haptic.impactOccurred()
+            selectAttachment(hit.id)
+        } else {
+            selectAttachment(nil)
+            if PageImageClipboard.shared.hasPasteableImage {
+                let haptic = UIImpactFeedbackGenerator(style: .light)
+                haptic.impactOccurred()
+                selectionHUDView.showPasteMenu(at: canvasPt, pageCanvasSize: pageCanvasSize)
+            }
+        }
     }
 
     private func hitTestAttachment(at canvasPoint: CGPoint) -> PageImageAttachment? {
@@ -1028,46 +1230,6 @@ final class PageImageLayerController: NSObject, UIGestureRecognizerDelegate {
             if abs(localX) <= item.width * 0.5 && abs(localY) <= item.height * 0.5 {
                 return item
             }
-        }
-        return nil
-    }
-
-    private func presentContextActions(
-        for attachment: PageImageAttachment,
-        sourcePointInHost: CGPoint,
-        hostView: UIView
-    ) {
-        guard let presenter = findTopViewController(from: hostView) else { return }
-        let alert = UIAlertController(title: "Görsel İşlemleri", message: nil, preferredStyle: .actionSheet)
-        alert.addAction(UIAlertAction(title: "90° Döndür", style: .default) { [weak self] _ in
-            self?.rotateAttachmentBy90(id: attachment.id)
-        })
-        alert.addAction(UIAlertAction(title: "Öne Getir", style: .default) { [weak self] _ in
-            self?.bringAttachmentToFront(id: attachment.id)
-        })
-        alert.addAction(UIAlertAction(title: "Görseli Sil", style: .destructive) { [weak self] _ in
-            self?.deleteAttachment(id: attachment.id)
-        })
-        alert.addAction(UIAlertAction(title: "Vazgeç", style: .cancel))
-
-        if let popover = alert.popoverPresentationController {
-            popover.sourceView = hostView
-            popover.sourceRect = CGRect(origin: sourcePointInHost, size: CGSize(width: 1, height: 1))
-        }
-        presenter.present(alert, animated: true)
-    }
-
-    private func findTopViewController(from view: UIView?) -> UIViewController? {
-        var responder: UIResponder? = view
-        while let current = responder {
-            if let vc = current as? UIViewController {
-                var top = vc
-                while let presented = top.presentedViewController {
-                    top = presented
-                }
-                return top
-            }
-            responder = current.next
         }
         return nil
     }

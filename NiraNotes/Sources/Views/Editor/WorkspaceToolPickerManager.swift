@@ -148,52 +148,52 @@ enum DrawingToolKind: String, CaseIterable, Identifiable, Codable, Sendable {
 
     var widthRange: ClosedRange<CGFloat> {
         switch self {
-        case .ballpoint: return 1.0...12.0
-        case .fountain: return 1.5...16.0
-        case .fineliner: return 0.6...6.0
-        case .calligraphy: return 3.0...22.0
-        case .pencil: return 1.5...16.0
-        case .dashedPen: return 1.5...10.0
-        case .dottedPen: return 2.0...12.0
-        case .doubleLinePen: return 1.2...6.5
-        case .highlighter: return 8.0...36.0
-        case .crayon: return 4.0...28.0
-        case .watercolor: return 6.0...36.0
-        case .laserPointer: return 3.0...12.0
-        case .eraser: return 6.0...48.0
+        case .ballpoint: return 0.2...24.0
+        case .fountain: return 0.4...24.0
+        case .fineliner: return 0.2...24.0
+        case .calligraphy: return 1.0...28.0
+        case .pencil: return 0.4...24.0
+        case .dashedPen: return 0.4...20.0
+        case .dottedPen: return 0.5...20.0
+        case .doubleLinePen: return 0.4...14.0
+        case .highlighter: return 6.0...44.0
+        case .crayon: return 2.0...32.0
+        case .watercolor: return 4.0...44.0
+        case .laserPointer: return 2.0...16.0
+        case .eraser: return 4.0...56.0
         case .lasso: return 1.0...1.0
         }
     }
 
     var widthPresets: [CGFloat] {
         switch self {
-        case .ballpoint: return [1.5, 2.5, 4.0, 6.5]
-        case .fountain: return [2.0, 3.8, 6.0, 9.0]
-        case .fineliner: return [0.8, 1.3, 2.0, 3.2]
-        case .calligraphy: return [4.5, 7.5, 11.0, 16.0]
-        case .pencil: return [2.0, 3.5, 6.0, 10.0]
-        case .dashedPen: return [2.0, 3.5, 5.5, 8.0]
-        case .dottedPen: return [2.5, 4.0, 6.5, 9.5]
-        case .doubleLinePen: return [1.6, 2.4, 3.6, 5.0]
-        case .highlighter: return [12.0, 18.0, 24.0, 32.0]
-        case .crayon: return [6.0, 10.0, 16.0, 24.0]
-        case .watercolor: return [8.0, 14.0, 22.0, 32.0]
-        case .laserPointer: return [4.0, 6.0, 8.5, 11.0]
-        case .eraser: return [8.0, 16.0, 28.0, 42.0]
+        case .ballpoint: return [0.3, 0.7, 1.5, 3.5, 8.0]
+        case .fountain: return [0.5, 1.2, 2.5, 5.0, 10.0]
+        case .fineliner: return [0.3, 0.7, 1.5, 3.5, 8.0]
+        case .calligraphy: return [1.5, 4.0, 7.5, 13.0, 20.0]
+        case .pencil: return [0.5, 1.2, 2.5, 5.0, 10.0]
+        case .dashedPen: return [0.5, 1.2, 2.5, 5.0, 10.0]
+        case .dottedPen: return [0.6, 1.5, 3.0, 6.0, 12.0]
+        case .doubleLinePen: return [0.5, 1.0, 2.0, 4.0, 7.0]
+        case .highlighter: return [8.0, 14.0, 20.0, 28.0, 38.0]
+        case .crayon: return [3.0, 6.0, 11.0, 18.0, 26.0]
+        case .watercolor: return [5.0, 10.0, 18.0, 28.0, 38.0]
+        case .laserPointer: return [3.0, 5.0, 8.0, 12.0]
+        case .eraser: return [6.0, 14.0, 26.0, 42.0]
         case .lasso: return []
         }
     }
 
     var defaultWidth: CGFloat {
         switch self {
-        case .ballpoint: return 2.5
-        case .fountain: return 3.8
-        case .fineliner: return 1.3
+        case .ballpoint: return 1.5
+        case .fountain: return 2.5
+        case .fineliner: return 0.7
         case .calligraphy: return 7.5
-        case .pencil: return 3.5
-        case .dashedPen: return 3.2
-        case .dottedPen: return 4.0
-        case .doubleLinePen: return 2.2
+        case .pencil: return 2.5
+        case .dashedPen: return 2.5
+        case .dottedPen: return 3.0
+        case .doubleLinePen: return 1.8
         case .highlighter: return 18.0
         case .crayon: return 10.0
         case .watercolor: return 14.0
@@ -201,6 +201,40 @@ enum DrawingToolKind: String, CaseIterable, Identifiable, Codable, Sendable {
         case .eraser: return 16.0
         case .lasso: return 1.0
         }
+    }
+
+    /// Maps logical pen width to a normalized `0...1` logarithmic slider position
+    /// so ultra-fine adjustments (`0.2 – 2.5 pt`) occupy generous slider travel.
+    func sliderPosition(for width: CGFloat) -> CGFloat {
+        let lo = max(Double(widthRange.lowerBound), 0.05)
+        let hi = max(Double(widthRange.upperBound), lo + 0.01)
+        let clamped = min(max(Double(width), lo), hi)
+        return CGFloat(log(clamped / lo) / log(hi / lo))
+    }
+
+    /// Inverse logarithmic mapping from normalized `0...1` slider position to logical width in `pt`.
+    func width(forSliderPosition position: CGFloat) -> CGFloat {
+        let lo = max(Double(widthRange.lowerBound), 0.05)
+        let hi = max(Double(widthRange.upperBound), lo + 0.01)
+        let t = min(max(Double(position), 0.0), 1.0)
+        let raw = lo * pow(hi / lo, t)
+        let snapped: Double
+        if raw < 1.0 {
+            snapped = (raw * 20.0).rounded() / 20.0
+        } else if raw < 5.0 {
+            snapped = (raw * 10.0).rounded() / 10.0
+        } else {
+            snapped = (raw * 2.0).rounded() / 2.0
+        }
+        return min(max(CGFloat(snapped), widthRange.lowerBound), widthRange.upperBound)
+    }
+
+    static func formattedWidth(_ width: CGFloat) -> String {
+        if width < 1.0 {
+            let hundredths = Int((width * 100).rounded()) % 10
+            return hundredths == 0 ? String(format: "%.1f", width) : String(format: "%.2f", width)
+        }
+        return String(format: "%.1f", width)
     }
 
     var defaultOpacity: CGFloat {
@@ -223,7 +257,7 @@ enum DrawingToolKind: String, CaseIterable, Identifiable, Codable, Sendable {
     ]
 }
 
-enum EraserMode: String, CaseIterable, Identifiable, Sendable {
+enum EraserMode: String, CaseIterable, Identifiable, Codable, Sendable {
     case vector
     case bitmap
 
@@ -293,24 +327,30 @@ private final class WeakCanvasBox {
 @MainActor
 @Observable
 final class WorkspaceToolPickerManager {
-    private static let pinnedToolsKey = "com.kewelhear.niranotes.pinnedDrawingTools"
-
     var activePane: EditorPaneSlot = .primary
 
     /// Controls visibility of the embedded Custom Drawing Bar.
-    var isToolPickerVisible: Bool = true
+    var isToolPickerVisible: Bool = true {
+        didSet {
+            persistPreferencesIfReady()
+        }
+    }
+
+    /// True while the regional screenshot / snipping overlay is active over the current pane.
+    var isScreenshotModeActive: Bool = false
 
     /// User-customizable list of tools pinned to the quick top bar.
-    var pinnedTools: [DrawingToolKind] {
+    var pinnedTools: [DrawingToolKind] = DrawingToolKind.defaultPinnedTools {
         didSet {
-            if let data = try? JSONEncoder().encode(pinnedTools) {
-                UserDefaults.standard.set(data, forKey: Self.pinnedToolsKey)
-            }
+            persistPreferencesIfReady()
         }
     }
 
     var selectedTool: DrawingToolKind = .ballpoint {
         didSet {
+            if isScreenshotModeActive {
+                isScreenshotModeActive = false
+            }
             if oldValue != selectedTool {
                 previousTool = oldValue
             }
@@ -318,6 +358,7 @@ final class WorkspaceToolPickerManager {
                 previousNonEraserTool = selectedTool
             }
             applyCurrentToolToAllCanvases()
+            persistPreferencesIfReady()
         }
     }
 
@@ -325,7 +366,11 @@ final class WorkspaceToolPickerManager {
     var previousNonEraserTool: DrawingToolKind = .ballpoint
 
     /// Straight-line lock option for the Highlighter tool.
-    var highlighterStraightLineLock: Bool = false
+    var highlighterStraightLineLock: Bool = false {
+        didSet {
+            persistPreferencesIfReady()
+        }
+    }
 
     /// Synced from AppSettingsStore
     var pencilDoubleTapAction: PencilDoubleTapAction = .switchToEraser
@@ -334,14 +379,19 @@ final class WorkspaceToolPickerManager {
     var eraserMode: EraserMode = .vector {
         didSet {
             applyCurrentToolToAllCanvases()
+            persistPreferencesIfReady()
         }
     }
 
     var eraserWidth: CGFloat = DrawingToolKind.eraser.defaultWidth {
         didSet {
             applyCurrentToolToAllCanvases()
+            persistPreferencesIfReady()
         }
     }
+
+    /// Up to 4 recently picked custom colors persisted across sessions.
+    var recentCustomColors: [CodableRGBA] = []
 
     private var toolWidths: [DrawingToolKind: CGFloat] = [
         .ballpoint: DrawingToolKind.ballpoint.defaultWidth,
@@ -392,6 +442,7 @@ final class WorkspaceToolPickerManager {
     var canUndoActivePane: Bool = false
     var canRedoActivePane: Bool = false
 
+    @ObservationIgnored private var isRestoringPreferences: Bool = true
     @ObservationIgnored private var registeredCanvases: [ObjectIdentifier: WeakCanvasBox] = [:]
     @ObservationIgnored private weak var focusedCanvas: PKCanvasView?
     @ObservationIgnored private var paneUndoHandlers: [EditorPaneSlot: () -> Void] = [:]
@@ -400,13 +451,85 @@ final class WorkspaceToolPickerManager {
     @ObservationIgnored var onRequestInsertMedia: ((MediaInsertSource) -> Void)?
 
     init() {
-        if let data = UserDefaults.standard.data(forKey: Self.pinnedToolsKey),
-           let decoded = try? JSONDecoder().decode([DrawingToolKind].self, from: data),
-           !decoded.isEmpty {
-            self.pinnedTools = decoded
-        } else {
-            self.pinnedTools = DrawingToolKind.defaultPinnedTools
+        isRestoringPreferences = true
+        if let saved = ToolPreferencesStore.load() {
+            if !saved.pinnedTools.isEmpty {
+                self.pinnedTools = saved.pinnedTools
+            }
+            self.isToolPickerVisible = saved.isToolPickerVisible
+            self.selectedTool = saved.selectedTool
+            self.previousTool = saved.previousTool
+            self.previousNonEraserTool = saved.previousNonEraserTool == .eraser ? .ballpoint : saved.previousNonEraserTool
+            self.eraserMode = saved.eraserMode
+            let eraserRange = DrawingToolKind.eraser.widthRange
+            self.eraserWidth = min(max(saved.eraserWidth, eraserRange.lowerBound), eraserRange.upperBound)
+            self.highlighterStraightLineLock = saved.highlighterStraightLineLock
+            self.recentCustomColors = saved.recentCustomColors
+
+            for (rawKey, rawWidth) in saved.toolWidths {
+                if let tool = DrawingToolKind(rawValue: rawKey), tool.isInkingTool {
+                    let r = tool.widthRange
+                    self.toolWidths[tool] = min(max(rawWidth, r.lowerBound), r.upperBound)
+                }
+            }
+            for (rawKey, rawOpacity) in saved.toolOpacities {
+                if let tool = DrawingToolKind(rawValue: rawKey), tool.isInkingTool {
+                    self.toolOpacities[tool] = min(max(rawOpacity, 0.15), 1.0)
+                }
+            }
+            for (rawKey, rgba) in saved.toolColors {
+                if let tool = DrawingToolKind(rawValue: rawKey), tool.isInkingTool {
+                    self.toolColors[tool] = rgba.uiColor
+                }
+            }
+        } else if let legacyPinned = ToolPreferencesStore.loadLegacyPinnedTools() {
+            self.pinnedTools = legacyPinned
         }
+        isRestoringPreferences = false
+    }
+
+    private func persistPreferencesIfReady() {
+        guard !isRestoringPreferences else { return }
+
+        var widthsDict: [String: CGFloat] = [:]
+        for (tool, w) in toolWidths {
+            widthsDict[tool.rawValue] = w
+        }
+        var opacitiesDict: [String: CGFloat] = [:]
+        for (tool, o) in toolOpacities {
+            opacitiesDict[tool.rawValue] = o
+        }
+        var colorsDict: [String: CodableRGBA] = [:]
+        for (tool, c) in toolColors {
+            colorsDict[tool.rawValue] = CodableRGBA(uiColor: c)
+        }
+
+        let snapshot = ToolPreferencesSnapshot(
+            selectedTool: selectedTool,
+            previousTool: previousTool,
+            previousNonEraserTool: previousNonEraserTool,
+            pinnedTools: pinnedTools,
+            isToolPickerVisible: isToolPickerVisible,
+            eraserMode: eraserMode,
+            eraserWidth: eraserWidth,
+            highlighterStraightLineLock: highlighterStraightLineLock,
+            toolWidths: widthsDict,
+            toolOpacities: opacitiesDict,
+            toolColors: colorsDict,
+            recentCustomColors: recentCustomColors
+        )
+        ToolPreferencesStore.save(snapshot)
+    }
+
+    // MARK: - Screenshot / Snipping Tool Mode
+
+    func toggleScreenshotMode() {
+        isScreenshotModeActive.toggle()
+    }
+
+    func exitScreenshotMode() {
+        guard isScreenshotModeActive else { return }
+        isScreenshotModeActive = false
     }
 
     // MARK: - Top Bar Pinning
@@ -455,15 +578,16 @@ final class WorkspaceToolPickerManager {
         let range = tool.widthRange
         let clamped = min(max(newWidth, range.lowerBound), range.upperBound)
         if tool == .eraser {
-            if abs(eraserWidth - clamped) > 0.01 {
+            if abs(eraserWidth - clamped) > 0.005 {
                 eraserWidth = clamped
             }
         } else if tool.isInkingTool {
-            if abs((toolWidths[tool] ?? tool.defaultWidth) - clamped) > 0.01 {
+            if abs((toolWidths[tool] ?? tool.defaultWidth) - clamped) > 0.005 {
                 toolWidths[tool] = clamped
                 if selectedTool == tool {
                     applyCurrentToolToAllCanvases()
                 }
+                persistPreferencesIfReady()
             }
         }
     }
@@ -483,11 +607,12 @@ final class WorkspaceToolPickerManager {
     func setOpacity(_ newOpacity: CGFloat, for tool: DrawingToolKind) {
         guard tool.isInkingTool else { return }
         let clamped = min(max(newOpacity, 0.15), 1.0)
-        if abs((toolOpacities[tool] ?? tool.defaultOpacity) - clamped) > 0.01 {
+        if abs((toolOpacities[tool] ?? tool.defaultOpacity) - clamped) > 0.005 {
             toolOpacities[tool] = clamped
             if selectedTool == tool {
                 applyCurrentToolToAllCanvases()
             }
+            persistPreferencesIfReady()
         }
     }
 
@@ -499,14 +624,27 @@ final class WorkspaceToolPickerManager {
         Color(uiColor: currentUIColor)
     }
 
-    func setCurrentColor(_ uiColor: UIColor) {
+    func setCurrentColor(_ uiColor: UIColor, recordCustomPalette: Bool = false) {
         guard selectedTool.isInkingTool else { return }
         toolColors[selectedTool] = uiColor
+        if recordCustomPalette {
+            let rgba = CodableRGBA(uiColor: uiColor)
+            recentCustomColors.removeAll { existing in
+                abs(existing.red - rgba.red) < 0.02
+                    && abs(existing.green - rgba.green) < 0.02
+                    && abs(existing.blue - rgba.blue) < 0.02
+            }
+            recentCustomColors.insert(rgba, at: 0)
+            if recentCustomColors.count > 4 {
+                recentCustomColors = Array(recentCustomColors.prefix(4))
+            }
+        }
         applyCurrentToolToAllCanvases()
+        persistPreferencesIfReady()
     }
 
-    func setCurrentColor(_ swiftUIColor: Color) {
-        setCurrentColor(UIColor(swiftUIColor))
+    func setCurrentColor(_ swiftUIColor: Color, recordCustomPalette: Bool = false) {
+        setCurrentColor(UIColor(swiftUIColor), recordCustomPalette: recordCustomPalette)
     }
 
     func color(for tool: DrawingToolKind) -> Color {
@@ -530,7 +668,10 @@ final class WorkspaceToolPickerManager {
              .crayon, .dashedPen, .dottedPen, .doubleLinePen:
             let inkType = selectedTool.inkType ?? .monoline
             let rawWidth = (toolWidths[selectedTool] ?? selectedTool.defaultWidth) * safeScale
-            let clamped = min(max(rawWidth, 0.35), inkType.validWidthRange.upperBound)
+            // Preserve true ultra-fine strokes (e.g. 0.2 pt * 2.5x = 0.50 in supersampled space)
+            // without artificially clamping upward to 1.0 pt while honoring PencilKit's upper limit.
+            let minEffective = min(0.2 * safeScale, inkType.validWidthRange.lowerBound)
+            let clamped = min(max(rawWidth, minEffective), inkType.validWidthRange.upperBound)
             let colored = (toolColors[selectedTool] ?? .black).withAlphaComponent(alpha)
             return PKInkingTool(inkType, color: colored, width: clamped)
 
@@ -556,7 +697,7 @@ final class WorkspaceToolPickerManager {
             return PKInkingTool(inkType, color: baseColor.withAlphaComponent(alpha), width: clamped)
 
         case .eraser:
-            let scaledEraserWidth = min(max(eraserWidth * safeScale, 2.0), 120.0)
+            let scaledEraserWidth = min(max(eraserWidth * safeScale, 2.0), 160.0)
             return PKEraserTool(eraserMode.pkEraserType, width: scaledEraserWidth)
 
         case .lasso:

@@ -12,10 +12,10 @@ struct ToolLibraryPopoverView: View {
         GridItem(.flexible(), spacing: 10)
     ]
 
-    private var activeWidthBinding: Binding<CGFloat> {
+    private var activeLogWidthBinding: Binding<CGFloat> {
         Binding(
-            get: { manager.currentWidth },
-            set: { manager.setCurrentWidth($0) }
+            get: { manager.selectedTool.sliderPosition(for: manager.currentWidth) },
+            set: { manager.setCurrentWidth(manager.selectedTool.width(forSliderPosition: $0)) }
         )
     }
 
@@ -217,10 +217,10 @@ struct ToolLibraryPopoverView: View {
                                 .font(.caption.weight(.medium))
                                 .foregroundStyle(Color.secondary)
                             Spacer()
-                            Text(String(format: "%.1f pt", manager.currentWidth))
+                            Text("\(DrawingToolKind.formattedWidth(manager.currentWidth)) pt")
                                 .font(.caption.monospacedDigit().weight(.semibold))
                         }
-                        Slider(value: activeWidthBinding, in: tool.widthRange)
+                        Slider(value: activeLogWidthBinding, in: 0...1)
                     }
 
                     if tool.isInkingTool {

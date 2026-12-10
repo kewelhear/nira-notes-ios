@@ -6,12 +6,14 @@ private enum NotebookModalSheet: Identifiable {
     case pageNavigator
     case templateCustomizer
     case sharePDF(ExportedPDFItem)
+    case shareImage(SharedImageItem)
 
     var id: String {
         switch self {
         case .pageNavigator: return "pageNavigator"
         case .templateCustomizer: return "templateCustomizer"
         case .sharePDF(let item): return "sharePDF-\(item.id.uuidString)"
+        case .shareImage(let item): return "shareImage-\(item.id.uuidString)"
         }
     }
 }
@@ -57,6 +59,7 @@ struct NotebookEditorView: View {
 
     @State private var isExportingPDF: Bool = false
     @State private var exportErrorMessage: String?
+    @State private var screenshotToastMessage: String?
 
     private var document: NoteDocument? {
         store.document(for: documentID)
@@ -178,6 +181,39 @@ struct NotebookEditorView: View {
                         )
                     }
 
+                    if toolPickerManager.isScreenshotModeActive && (!isSplitMode || isActivePane) {
+                        RegionScreenshotOverlayView(
+                            onCopyRegion: { rect, overlaySize in
+                                handleScreenshotAction(rect: rect, overlaySize: overlaySize, share: false)
+                            },
+                            onShareRegion: { rect, overlaySize in
+                                handleScreenshotAction(rect: rect, overlaySize: overlaySize, share: true)
+                            },
+                            onCancel: {
+                                toolPickerManager.exitScreenshotMode()
+                            }
+                        )
+                        .ignoresSafeArea(.container, edges: .bottom)
+                        .zIndex(22)
+                    }
+
+                    if let toast = screenshotToastMessage {
+                        HStack(spacing: 8) {
+                            Image(systemName: "checkmark.circle.fill")
+                                .foregroundStyle(.green)
+                            Text(toast)
+                                .font(.caption.weight(.semibold))
+                        }
+                        .padding(.horizontal, 14)
+                        .padding(.vertical, 9)
+                        .background(.ultraThickMaterial, in: Capsule())
+                        .shadow(color: .black.opacity(0.16), radius: 8, x: 0, y: 3)
+                        .padding(.top, 14)
+                        .transition(.opacity.combined(with: .move(edge: .top)))
+                        .zIndex(24)
+                        .allowsHitTesting(false)
+                    }
+
                     if isExtractingInPlace {
                         ZStack {
                             Color.black.opacity(0.20)
@@ -236,6 +272,9 @@ struct NotebookEditorView: View {
                 }
             case .sharePDF(let item):
                 ActivityShareSheet(items: [item.url])
+                    .ignoresSafeArea()
+            case .shareImage(let item):
+                ActivityShareSheet(items: [item.image])
                     .ignoresSafeArea()
             }
         }
@@ -844,6 +883,37 @@ struct NotebookEditorView: View {
             return
         }
         onRegionCaptured(cropped, label)
+    }
+
+    private func handleScreenshotAction(rect: CGRect, overlaySize: CGSize, share: Bool) {
+        canvasController.saveNow()
+        let viewportImage = canvasController.captureViewportSnapshot()
+        toolPickerManager.exitScreenshotMode()
+
+        guard let viewportImage,
+              let cropped = PageSnapshotRenderer.cropViewportImage(
+                  viewportImage,
+                  rectInView: rect,
+                  viewSize: overlaySize
+              ) else {
+            return
+        }
+
+        if share {
+            activeSheet = .shareImage(SharedImageItem(image: cropped))
+        } else {
+            PageImageClipboard.shared.copy(image: cropped)
+            let haptic = UINotificationFeedbackGenerator()
+            haptic.notificationOccurred(.success)
+            withAnimation(.easeInOut(duration: 0.18)) {
+                screenshotToastMessage = "Ekran görüntüsü panoya kopyalandı ✓"
+            }
+            DispatchQueue.main.asyncAfter(deadline: .now() + 2.2) {
+                withAnimation(.easeInOut(duration: 0.2)) {
+                    screenshotToastMessage = nil
+                }
+            }
+        }
     }
 
     private func exportAsPDF(doc: NoteDocument) {

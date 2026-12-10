@@ -10,20 +10,20 @@ struct CustomDrawingToolbarView: View {
     @State private var showEraserPopover: Bool = false
     @State private var showHighlighterPopover: Bool = false
     @State private var showWidthPopover: Bool = false
-    @State private var tooltipTool: DrawingToolKind?
+    @State private var tooltipText: String?
     @State private var availableWidth: CGFloat = 0
 
     private var activeColorBinding: Binding<Color> {
         Binding(
             get: { manager.currentSwiftUIColor },
-            set: { manager.setCurrentColor($0) }
+            set: { manager.setCurrentColor($0, recordCustomPalette: true) }
         )
     }
 
-    private var activeWidthBinding: Binding<CGFloat> {
+    private var activeLogWidthBinding: Binding<CGFloat> {
         Binding(
-            get: { manager.currentWidth },
-            set: { manager.setCurrentWidth($0) }
+            get: { manager.selectedTool.sliderPosition(for: manager.currentWidth) },
+            set: { manager.setCurrentWidth(manager.selectedTool.width(forSliderPosition: $0)) }
         )
     }
 
@@ -64,8 +64,8 @@ struct CustomDrawingToolbarView: View {
             }
 
             // Floating long-press tool name hint pill
-            if let tip = tooltipTool {
-                Text(tip.displayName)
+            if let tip = tooltipText {
+                Text(tip)
                     .font(.caption2.weight(.semibold))
                     .foregroundStyle(Color.white)
                     .padding(.horizontal, 10)
@@ -80,11 +80,14 @@ struct CustomDrawingToolbarView: View {
 
     private var toolbarPillContent: some View {
         HStack(spacing: 10) {
-            // MARK: - Pinned Custom Vector Drawing Tools
+            // MARK: - Pinned Custom Vector Drawing Tools + Regional Screenshot Tool
             HStack(spacing: 6) {
                 ForEach(manager.visibleToolbarTools) { tool in
                     toolIconButton(for: tool)
                 }
+
+                // Regional Screenshot / Snipping Tool right beside Lasso
+                screenshotToolButton
 
                 // "Tüm Kalemler / Araç Paneli" Big Popover Button
                 Button {
@@ -112,11 +115,11 @@ struct CustomDrawingToolbarView: View {
                 .help("Tüm Kalemler ve Araç Paneli")
             }
 
-            // MARK: - Thickness Presets + Fine Slider (Width & Opacity)
-            if manager.selectedTool != .lasso {
+            // MARK: - Thickness Presets + Logarithmic Fine Slider (Width & Opacity)
+            if manager.selectedTool != .lasso && !manager.isScreenshotModeActive {
                 toolbarDivider
 
-                HStack(spacing: 6) {
+                HStack(spacing: 5) {
                     ForEach(manager.selectedTool.widthPresets, id: \.self) { preset in
                         thicknessPresetButton(preset)
                     }
@@ -127,7 +130,7 @@ struct CustomDrawingToolbarView: View {
                         HStack(spacing: 3) {
                             Image(systemName: "slider.horizontal.3")
                                 .font(.caption)
-                            Text(String(format: "%.1f", manager.currentWidth))
+                            Text(DrawingToolKind.formattedWidth(manager.currentWidth))
                                 .font(.caption2.monospacedDigit().weight(.semibold))
                         }
                         .padding(.horizontal, 8)
@@ -146,13 +149,26 @@ struct CustomDrawingToolbarView: View {
                 }
             }
 
-            // MARK: - Color Palette + Custom ColorPicker
-            if manager.selectedTool.isInkingTool {
+            // MARK: - Color Palette + Recent Custom Colors + ColorPicker
+            if manager.selectedTool.isInkingTool && !manager.isScreenshotModeActive {
                 toolbarDivider
 
-                HStack(spacing: 7) {
+                HStack(spacing: 6) {
                     ForEach(activePalette) { preset in
                         colorSwatchButton(preset)
+                    }
+
+                    ForEach(Array(manager.recentCustomColors.prefix(2).enumerated()), id: \.offset) { _, rgba in
+                        let uiColor = rgba.uiColor
+                        if !activePalette.contains(where: { colorsApproximatelyEqual($0.uiColor, uiColor) }) {
+                            colorSwatchButton(
+                                PenColorPreset(
+                                    id: "custom-\(rgba.red)-\(rgba.green)-\(rgba.blue)",
+                                    name: "Özel Renk",
+                                    uiColor: uiColor
+                                )
+                            )
+                        }
                     }
 
                     ColorPicker("", selection: activeColorBinding, supportsOpacity: false)
@@ -250,7 +266,7 @@ struct CustomDrawingToolbarView: View {
 
     @ViewBuilder
     private func toolIconButton(for tool: DrawingToolKind) -> some View {
-        let isSelected = manager.selectedTool == tool
+        let isSelected = (manager.selectedTool == tool) && !manager.isScreenshotModeActive
         let inkColor = manager.color(for: tool)
 
         Button {
@@ -260,6 +276,7 @@ struct CustomDrawingToolbarView: View {
                 showHighlighterPopover = true
             } else {
                 withAnimation(.spring(response: 0.24, dampingFraction: 0.72)) {
+                    manager.isScreenshotModeActive = false
                     manager.selectedTool = tool
                 }
             }
@@ -301,16 +318,7 @@ struct CustomDrawingToolbarView: View {
         .simultaneousGesture(
             LongPressGesture(minimumDuration: 0.4)
                 .onEnded { _ in
-                    withAnimation(.easeInOut(duration: 0.15)) {
-                        tooltipTool = tool
-                    }
-                    DispatchQueue.main.asyncAfter(deadline: .now() + 1.4) {
-                        if tooltipTool == tool {
-                            withAnimation(.easeInOut(duration: 0.2)) {
-                                tooltipTool = nil
-                            }
-                        }
-                    }
+                    showTooltip(tool.displayName)
                 }
         )
         .accessibilityLabel(tool.displayName)
@@ -335,13 +343,77 @@ struct CustomDrawingToolbarView: View {
         }
     }
 
+    // MARK: - Regional Screenshot / Snipping Tool Button
+
+    private var screenshotToolButton: some View {
+        let isActive = manager.isScreenshotModeActive
+
+        return Button {
+            withAnimation(.spring(response: 0.24, dampingFraction: 0.72)) {
+                manager.toggleScreenshotMode()
+            }
+        } label: {
+            ZStack {
+                RoundedRectangle(cornerRadius: 12, style: .continuous)
+                    .fill(
+                        isActive
+                            ? Color.accentColor.opacity(0.20)
+                            : Color(uiColor: .secondarySystemFill).opacity(0.72)
+                    )
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 12, style: .continuous)
+                            .strokeBorder(
+                                isActive ? Color.accentColor : Color.clear,
+                                lineWidth: isActive ? 1.8 : 0
+                            )
+                    )
+                    .shadow(
+                        color: isActive ? Color.accentColor.opacity(0.32) : Color.clear,
+                        radius: isActive ? 6 : 0,
+                        x: 0,
+                        y: isActive ? 3 : 0
+                    )
+
+                Image(systemName: "crop")
+                    .font(.system(size: 16, weight: .semibold))
+                    .foregroundStyle(isActive ? Color.accentColor : Color.primary)
+            }
+            .frame(width: 42, height: 40)
+            .scaleEffect(isActive ? 1.05 : 1.0)
+            .offset(y: isActive ? -4.0 : 0)
+            .animation(.spring(response: 0.24, dampingFraction: 0.72), value: isActive)
+        }
+        .buttonStyle(.plain)
+        .simultaneousGesture(
+            LongPressGesture(minimumDuration: 0.4)
+                .onEnded { _ in
+                    showTooltip("Ekran Görüntüsü (Bölge Kırp)")
+                }
+        )
+        .accessibilityLabel("Ekran Görüntüsü Al")
+        .help("Bölgesel Ekran Görüntüsü / Kırpma Aracı")
+    }
+
+    private func showTooltip(_ text: String) {
+        withAnimation(.easeInOut(duration: 0.15)) {
+            tooltipText = text
+        }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 1.4) {
+            if tooltipText == text {
+                withAnimation(.easeInOut(duration: 0.2)) {
+                    tooltipText = nil
+                }
+            }
+        }
+    }
+
     // MARK: - Thickness Preset Button
 
     private func thicknessPresetButton(_ width: CGFloat) -> some View {
-        let isSelected = abs(manager.currentWidth - width) < 0.35
-        let range = manager.selectedTool.widthRange
-        let normalized = (width - range.lowerBound) / max(range.upperBound - range.lowerBound, 1)
-        let dotDiameter = 5.0 + normalized * 12.0
+        let tolerance = max(width * 0.14, 0.08)
+        let isSelected = abs(manager.currentWidth - width) <= tolerance
+        let normalized = manager.selectedTool.sliderPosition(for: width)
+        let dotDiameter = 4.0 + normalized * 13.0
 
         return Button {
             manager.setCurrentWidth(width)
@@ -372,7 +444,8 @@ struct CustomDrawingToolbarView: View {
             }
         }
         .buttonStyle(.plain)
-        .accessibilityLabel("\(String(format: "%.1f", width)) pt kalınlık")
+        .accessibilityLabel("\(DrawingToolKind.formattedWidth(width)) pt kalınlık")
+        .help("\(DrawingToolKind.formattedWidth(width)) pt")
     }
 
     // MARK: - Color Swatch Button
@@ -476,22 +549,51 @@ struct CustomDrawingToolbarView: View {
     }
 
     private var widthAndOpacityPopover: some View {
-        VStack(alignment: .leading, spacing: 12) {
+        let range = manager.selectedTool.widthRange
+        let presets = manager.selectedTool.widthPresets
+
+        return VStack(alignment: .leading, spacing: 12) {
             HStack {
                 Text("\(manager.selectedTool.displayName) Kalınlığı")
                     .font(.subheadline.weight(.semibold))
                 Spacer()
-                Text(String(format: "%.1f pt", manager.currentWidth))
+                Text("\(DrawingToolKind.formattedWidth(manager.currentWidth)) pt")
                     .font(.caption.monospacedDigit().weight(.bold))
                     .foregroundStyle(Color.accentColor)
             }
 
-            Slider(
-                value: activeWidthBinding,
-                in: manager.selectedTool.widthRange
-            )
+            VStack(spacing: 4) {
+                Slider(value: activeLogWidthBinding, in: 0...1)
+
+                HStack {
+                    Text("\(DrawingToolKind.formattedWidth(range.lowerBound)) pt")
+                    Spacer()
+                    Text("Hassas Ölçek")
+                    Spacer()
+                    Text("\(DrawingToolKind.formattedWidth(range.upperBound)) pt")
+                }
+                .font(.caption2.monospacedDigit())
+                .foregroundStyle(Color.secondary)
+            }
+
+            if !presets.isEmpty {
+                HStack(spacing: 6) {
+                    ForEach(presets, id: \.self) { preset in
+                        let tol = max(preset * 0.14, 0.08)
+                        let active = abs(manager.currentWidth - preset) <= tol
+                        Button(DrawingToolKind.formattedWidth(preset)) {
+                            manager.setCurrentWidth(preset)
+                        }
+                        .buttonStyle(.bordered)
+                        .controlSize(.mini)
+                        .tint(active ? Color.accentColor : nil)
+                    }
+                }
+            }
 
             if manager.selectedTool.isInkingTool {
+                Divider()
+
                 HStack {
                     Text("Opaklık")
                         .font(.subheadline.weight(.semibold))
@@ -513,7 +615,7 @@ struct CustomDrawingToolbarView: View {
             .padding(.top, 2)
         }
         .padding(16)
-        .frame(width: 260)
+        .frame(width: 288)
     }
 
     private var toolbarDivider: some View {

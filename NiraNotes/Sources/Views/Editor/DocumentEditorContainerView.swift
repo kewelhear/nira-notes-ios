@@ -717,6 +717,7 @@ struct DocumentEditorContainerView: View {
 
     private func toggleSplitView() {
         regionTranslatePane = nil
+        toolPickerManager.exitScreenshotMode()
         withAnimation(.easeInOut(duration: 0.2)) {
             isSplitViewActive.toggle()
             if !isSplitViewActive {
@@ -727,6 +728,7 @@ struct DocumentEditorContainerView: View {
 
     private func closeSplitView() {
         regionTranslatePane = nil
+        toolPickerManager.exitScreenshotMode()
         withAnimation(.easeInOut(duration: 0.2)) {
             isSplitViewActive = false
             toolPickerManager.activePane = .primary
@@ -736,6 +738,7 @@ struct DocumentEditorContainerView: View {
     private func swapPanes() {
         guard let secondID = secondaryDocumentID else { return }
         regionTranslatePane = nil
+        toolPickerManager.exitScreenshotMode()
         let firstID = primaryDocumentID
         withAnimation(.easeInOut(duration: 0.2)) {
             primaryDocumentID = secondID
@@ -763,6 +766,7 @@ struct DocumentEditorContainerView: View {
     }
 
     private func startRegionTranslation(in slot: EditorPaneSlot) {
+        toolPickerManager.exitScreenshotMode()
         regionTranslatePane = slot
     }
 
