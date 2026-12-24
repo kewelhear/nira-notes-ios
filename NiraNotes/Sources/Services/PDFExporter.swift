@@ -62,6 +62,13 @@ enum PDFExporter {
 
             let title = document.title
             let documentID = document.id
+            let pageIDs = store.ensurePDFPageIDs(for: documentID)
+            let pageAssetURLs: [(drawingURL: URL, imagesMetadataURL: URL)] = pageIDs.map { pageID in
+                (
+                    drawingURL: store.pdfAnnotationURL(documentID: documentID, pageID: pageID),
+                    imagesMetadataURL: store.pdfImagesMetadataURL(documentID: documentID, pageID: pageID)
+                )
+            }
             let annotationsDir = store.directoryURL(for: documentID)
                 .appendingPathComponent("annotations", isDirectory: true)
             let imagesDir = store.imagesDirectoryURL(for: documentID)
@@ -70,6 +77,7 @@ enum PDFExporter {
                 try renderAnnotatedPDF(
                     title: title,
                     sourcePDFURL: sourcePDFURL,
+                    pageAssetURLs: pageAssetURLs,
                     annotationsDirectoryURL: annotationsDir,
                     imagesDirectoryURL: imagesDir,
                     outputURL: outputURL
@@ -142,6 +150,7 @@ enum PDFExporter {
     private static func renderAnnotatedPDF(
         title: String,
         sourcePDFURL: URL,
+        pageAssetURLs: [(drawingURL: URL, imagesMetadataURL: URL)],
         annotationsDirectoryURL: URL,
         imagesDirectoryURL: URL,
         outputURL: URL
@@ -185,8 +194,9 @@ enum PDFExporter {
                     let canonicalSize = PDFPageGeometry.canonicalCanvasSize(for: page)
 
                     // 2. Placed & scanned images mapped 1:1 from canonical canvas size onto the PDF page
-                    let imagesMetadataURL = annotationsDirectoryURL
-                        .appendingPathComponent("page_\(pageIndex).images.json")
+                    let imagesMetadataURL = pageIndex < pageAssetURLs.count
+                        ? pageAssetURLs[pageIndex].imagesMetadataURL
+                        : annotationsDirectoryURL.appendingPathComponent("page_\(pageIndex).images.json")
                     PageImageRenderer.drawAttachments(
                         metadataURL: imagesMetadataURL,
                         imagesDirectoryURL: imagesDirectoryURL,
@@ -196,8 +206,9 @@ enum PDFExporter {
                     )
 
                     // 3. Overlay PencilKit annotation strokes mapped 1:1 from canonical canvas size onto the PDF page
-                    let drawingURL = annotationsDirectoryURL
-                        .appendingPathComponent("page_\(pageIndex).drawing")
+                    let drawingURL = pageIndex < pageAssetURLs.count
+                        ? pageAssetURLs[pageIndex].drawingURL
+                        : annotationsDirectoryURL.appendingPathComponent("page_\(pageIndex).drawing")
                     if let data = try? Data(contentsOf: drawingURL),
                        let rawDrawing = try? PKDrawing(data: data),
                        !rawDrawing.strokes.isEmpty {

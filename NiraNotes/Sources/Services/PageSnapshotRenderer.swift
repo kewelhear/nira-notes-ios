@@ -71,8 +71,17 @@ enum PageSnapshotRenderer {
     ) async -> UIImage? {
         store.flushPendingDrawingWrites()
         guard let sourcePDFURL = store.pdfURL(for: document) else { return nil }
-        let drawingURL = store.pdfAnnotationURL(documentID: document.id, pageIndex: pageIndex)
-        let imagesMetadataURL = store.pdfImagesMetadataURL(documentID: document.id, pageIndex: pageIndex)
+        let pageIDs = store.ensurePDFPageIDs(for: document.id)
+        let drawingURL: URL
+        let imagesMetadataURL: URL
+        if pageIndex >= 0, pageIndex < pageIDs.count {
+            let pageID = pageIDs[pageIndex]
+            drawingURL = store.pdfAnnotationURL(documentID: document.id, pageID: pageID)
+            imagesMetadataURL = store.pdfImagesMetadataURL(documentID: document.id, pageID: pageID)
+        } else {
+            drawingURL = store.legacyPDFAnnotationURL(documentID: document.id, pageIndex: pageIndex)
+            imagesMetadataURL = store.legacyPDFImagesMetadataURL(documentID: document.id, pageIndex: pageIndex)
+        }
         let imagesDirectoryURL = store.imagesDirectoryURL(for: document.id)
 
         return await Task.detached(priority: .userInitiated) {

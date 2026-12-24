@@ -144,8 +144,15 @@ final class ThumbnailGenerator {
 
         case .pdf:
             let pdfURL = store.pdfURL(for: document)
-            let drawingURL = store.pdfAnnotationURL(documentID: document.id, pageIndex: 0)
-            let imagesMetaURL = store.pdfImagesMetadataURL(documentID: document.id, pageIndex: 0)
+            let drawingURL: URL
+            let imagesMetaURL: URL
+            if let firstPageID = document.pdfPageIDs.first {
+                drawingURL = store.pdfAnnotationURL(documentID: document.id, pageID: firstPageID)
+                imagesMetaURL = store.pdfImagesMetadataURL(documentID: document.id, pageID: firstPageID)
+            } else {
+                drawingURL = store.legacyPDFAnnotationURL(documentID: document.id, pageIndex: 0)
+                imagesMetaURL = store.legacyPDFImagesMetadataURL(documentID: document.id, pageIndex: 0)
+            }
 
             return ThumbnailRenderJob(
                 documentID: document.id,

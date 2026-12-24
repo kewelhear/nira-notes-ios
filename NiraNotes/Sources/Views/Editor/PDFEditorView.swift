@@ -28,6 +28,9 @@ struct PDFEditorView: View {
     @State private var showClearConfirmation: Bool = false
     @State private var showRenameAlert: Bool = false
     @State private var showGoToPageAlert: Bool = false
+    @State private var showPageManager: Bool = false
+    @State private var directInsertRequest: PDFPageInsertionRequest?
+    @State private var isInsertingDirectPage: Bool = false
     @State private var renameText: String = ""
     @State private var pageJumpText: String = ""
     @State private var controller = PDFEditorController()
@@ -73,13 +76,23 @@ struct PDFEditorView: View {
                             PDFAnnotationCanvasView(
                                 documentID: doc.id,
                                 pdfURL: pdfURL,
+                                pdfRevision: doc.pdfRevision,
                                 initialPageIndex: doc.lastViewedPageIndex,
                                 pencilOnlyMode: store.pencilOnlyMode,
                                 scrollMode: scrollMode,
                                 paneSlot: paneSlot,
                                 toolPickerManager: toolPickerManager,
                                 store: store,
-                                controller: controller
+                                controller: controller,
+                                onRequestAddPageAtEnd: {
+                                    controller.saveAll()
+                                    let count = max(controller.pageCount, doc.pageCount)
+                                    directInsertRequest = PDFPageInsertionRequest(
+                                        insertionIndex: count,
+                                        referencePageIndex: max(count - 1, 0),
+                                        descriptionText: "Belgenin sonuna yeni sayfa eklenecek"
+                                    )
+                                }
                             )
                             .ignoresSafeArea(.container, edges: .bottom)
 
@@ -176,11 +189,47 @@ struct PDFEditorView: View {
                         }
                     }
 
-                    if isExportingPDF {
-                        exportProgressOverlay
+                    if isExportingPDF || isInsertingDirectPage {
+                        busyProgressOverlay(
+                            title: isInsertingDirectPage ? "Yeni sayfa ekleniyor..." : "PDF hazırlanıyor..."
+                        )
                     }
                 }
                 .background(Color(uiColor: .systemGroupedBackground))
+                .sheet(isPresented: $showPageManager) {
+                    PDFPageManagerView(
+                        documentID: doc.id,
+                        pdfURL: pdfURL,
+                        currentPageIndex: controller.currentPageIndex,
+                        store: store,
+                        onSelectPage: { index in
+                            controller.goToPage(index)
+                        },
+                        onMutationCompleted: { scrollToIdx in
+                            clearInPlaceTranslation()
+                            let freshRevision = store.document(for: doc.id)?.pdfRevision ?? doc.pdfRevision
+                            controller.reloadAfterMutation(
+                                documentID: doc.id,
+                                pdfURL: pdfURL,
+                                revision: freshRevision,
+                                scrollToPageIndex: scrollToIdx
+                            )
+                        }
+                    )
+                }
+                .sheet(item: $directInsertRequest) { request in
+                    PDFAddPageSheetView(
+                        request: request,
+                        onConfirm: { selectedStyle in
+                            insertDirectTemplatePage(
+                                doc: doc,
+                                pdfURL: pdfURL,
+                                request: request,
+                                style: selectedStyle
+                            )
+                        }
+                    )
+                }
                 .sheet(item: $exportedPDFItem) { item in
                     ActivityShareSheet(items: [item.url])
                         .ignoresSafeArea()
@@ -311,6 +360,19 @@ struct PDFEditorView: View {
 
             pageControlsPill()
 
+            // Sayfaları Yönet / Genel Bakış (PDF Page Overview & Reorder Grid)
+            Button {
+                controller.saveAll()
+                showPageManager = true
+            } label: {
+                Image(systemName: "square.grid.2x2")
+                    .font(.body.weight(.medium))
+                    .frame(width: 30, height: 30)
+            }
+            .buttonStyle(.bordered)
+            .controlSize(.small)
+            .help("Sayfaları Yönet / Genel Bakış")
+
             Spacer(minLength: 4)
 
             undoRedoButtons
@@ -440,6 +502,17 @@ struct PDFEditorView: View {
 
                 pageControlsPill(compact: true)
 
+                Button {
+                    controller.saveAll()
+                    showPageManager = true
+                } label: {
+                    Image(systemName: "square.grid.2x2")
+                        .font(.subheadline.weight(.medium))
+                        .frame(width: 26, height: 26)
+                }
+                .buttonStyle(.plain)
+                .help("Sayfaları Yönet / Genel Bakış")
+
                 pageToolsMenu(doc: doc, compact: true)
 
                 undoRedoButtons
@@ -487,6 +560,27 @@ struct PDFEditorView: View {
         let isTranslating = (inPlaceTranslationPageIndex == controller.currentPageIndex)
 
         Menu {
+            Button {
+                controller.saveAll()
+                showPageManager = true
+            } label: {
+                Label("Sayfaları Yönet / Genel Bakış", systemImage: "square.grid.2x2")
+            }
+
+            Button {
+                controller.saveAll()
+                let current = controller.currentPageIndex
+                directInsertRequest = PDFPageInsertionRequest(
+                    insertionIndex: current + 1,
+                    referencePageIndex: current,
+                    descriptionText: "Sayfa \(current + 1) sonrasına yeni sayfa eklenecek"
+                )
+            } label: {
+                Label("Sonrasına Sayfa Ekle", systemImage: "doc.badge.plus")
+            }
+
+            Divider()
+
             Button {
                 if isTranslating {
                     clearInPlaceTranslation()
@@ -688,7 +782,7 @@ struct PDFEditorView: View {
         }
     }
 
-    private var exportProgressOverlay: some View {
+    private func busyProgressOverlay(title: String) -> some View {
         ZStack {
             Color.black.opacity(0.22)
                 .ignoresSafeArea()
@@ -696,7 +790,7 @@ struct PDFEditorView: View {
             VStack(spacing: 12) {
                 ProgressView()
                     .controlSize(.large)
-                Text("PDF hazırlanıyor...")
+                Text(title)
                     .font(.subheadline.weight(.semibold))
             }
             .padding(.horizontal, 28)
@@ -708,6 +802,39 @@ struct PDFEditorView: View {
     }
 
     // MARK: - Actions & Context Registration
+
+    private func insertDirectTemplatePage(
+        doc: NoteDocument,
+        pdfURL: URL,
+        request: PDFPageInsertionRequest,
+        style: PaperTemplateStyle
+    ) {
+        guard !isInsertingDirectPage else { return }
+        controller.saveAll()
+        isInsertingDirectPage = true
+
+        Task {
+            do {
+                let result = try await store.insertTemplatePageInPDF(
+                    documentID: doc.id,
+                    at: request.insertionIndex,
+                    referencePageIndex: request.referencePageIndex,
+                    style: style
+                )
+                clearInPlaceTranslation()
+                let freshRevision = store.document(for: doc.id)?.pdfRevision ?? (doc.pdfRevision + 1)
+                controller.reloadAfterMutation(
+                    documentID: doc.id,
+                    pdfURL: pdfURL,
+                    revision: freshRevision,
+                    scrollToPageIndex: result.pageIndex
+                )
+            } catch {
+                exportErrorMessage = error.localizedDescription
+            }
+            isInsertingDirectPage = false
+        }
+    }
 
     private func startInPlaceTranslation(for doc: NoteDocument) {
         controller.saveAll()

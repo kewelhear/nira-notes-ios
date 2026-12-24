@@ -59,6 +59,20 @@ final class PDFEditorController {
         return PageSnapshotRenderer.captureView(containerView)
     }
 
+    func reloadAfterMutation(
+        documentID: UUID,
+        pdfURL: URL,
+        revision: Int,
+        scrollToPageIndex: Int? = nil
+    ) {
+        containerView?.reloadDocumentPreservingViewport(
+            documentID: documentID,
+            pdfURL: pdfURL,
+            revision: revision,
+            scrollToPageIndex: scrollToPageIndex
+        )
+    }
+
     func setInPlaceTranslation(
         pageIndex: Int,
         blocks: [TranslatedTextBlock],
@@ -234,9 +248,10 @@ final class PDFPageSlotView: UIView, PKCanvasViewDelegate {
     var documentID: UUID?
     var paneSlot: EditorPaneSlot = .primary
     private(set) var pageIndex: Int = -1
+    private(set) var pageID: UUID?
     private(set) var pageCanvasSize: CGSize = PageOrientation.portrait.pageSize
 
-    var onDrawingChanged: ((Int, PKDrawing) -> Void)?
+    var onDrawingChanged: ((UUID, PKDrawing) -> Void)?
     var onUndoStateChanged: (() -> Void)?
     var onPageBecameActive: ((Int) -> Void)?
     var onStrokeDidBegin: (() -> Void)?
@@ -409,17 +424,19 @@ final class PDFPageSlotView: UIView, PKCanvasViewDelegate {
 
     func loadPage(
         pageIndex: Int,
+        pageID: UUID,
         pdfPage: PDFPage,
         document: PDFDocument,
         canvasSize: CGSize
     ) {
-        if self.pageIndex == pageIndex { return }
+        if self.pageIndex == pageIndex && self.pageID == pageID { return }
 
         persistCurrentDrawingNow()
         loadPageTask?.cancel()
         shapeSnapCoordinator.clearPendingSnap()
 
         self.pageIndex = pageIndex
+        self.pageID = pageID
         self.pageCanvasSize = canvasSize
         hasUnsavedChanges = false
         pageLoadGeneration += 1
@@ -439,13 +456,13 @@ final class PDFPageSlotView: UIView, PKCanvasViewDelegate {
 
         imageLayerController.loadPage(
             documentID: documentID,
-            metadataURL: store.pdfImagesMetadataURL(documentID: documentID, pageIndex: pageIndex),
+            metadataURL: store.pdfImagesMetadataURL(documentID: documentID, pageID: pageID),
             imagesDirectoryURL: store.imagesDirectoryURL(for: documentID),
             pageCanvasSize: canvasSize,
             store: store
         )
 
-        let annotationURL = store.pdfAnnotationURL(documentID: documentID, pageIndex: pageIndex)
+        let annotationURL = store.pdfAnnotationURL(documentID: documentID, pageID: pageID)
         loadPageTask = Task { [weak self] in
             let savedDrawing = await Task.detached(priority: .userInitiated) {
                 let raw = LibraryStore.readDrawing(at: annotationURL)
@@ -459,7 +476,7 @@ final class PDFPageSlotView: UIView, PKCanvasViewDelegate {
             guard let self,
                   !Task.isCancelled,
                   self.pageLoadGeneration == expectedGeneration,
-                  self.pageIndex == pageIndex else {
+                  self.pageID == pageID else {
                 return
             }
 
@@ -499,10 +516,10 @@ final class PDFPageSlotView: UIView, PKCanvasViewDelegate {
     func persistCurrentDrawingNow() {
         pendingSaveWorkItem?.cancel()
         pendingSaveWorkItem = nil
-        guard hasUnsavedChanges, pageIndex >= 0 else { return }
+        guard hasUnsavedChanges, let pageID else { return }
         hasUnsavedChanges = false
         isUpdatingFromCanvas = true
-        onDrawingChanged?(pageIndex, canvasView.drawing)
+        onDrawingChanged?(pageID, canvasView.drawing)
         isUpdatingFromCanvas = false
     }
 
@@ -562,6 +579,7 @@ private struct PDFTranslationState {
 final class NiraPDFScrollContainerView: UIView, UIScrollViewDelegate {
     let scrollView = NiraScrollView()
     let pagesContentView = UIView()
+    private let addPageButton = UIButton(type: .system)
     private let loadingIndicator = UIActivityIndicatorView(style: .large)
 
     /// Single top-level Apple Pencil double-tap interaction owned by the container (strong delegate ref).
@@ -572,9 +590,12 @@ final class NiraPDFScrollContainerView: UIView, UIScrollViewDelegate {
     weak var controller: PDFEditorController?
     weak var store: LibraryStore?
     var paneSlot: EditorPaneSlot = .primary
+    var onRequestAddPageAtEnd: (() -> Void)?
 
     private(set) var loadedDocumentID: UUID?
+    private(set) var loadedRevision: Int = -1
     private var pdfDocument: PDFDocument?
+    private var pageIDs: [UUID] = []
     private var pageSizes: [CGSize] = []
     private var pageFrames: [CGRect] = []
     private var placeholderViews: [UIView] = []
@@ -591,6 +612,8 @@ final class NiraPDFScrollContainerView: UIView, UIScrollViewDelegate {
 
     private let pageSpacing: CGFloat = 16
     private let topPadding: CGFloat = 16
+    private let addButtonTopGap: CGFloat = 20
+    private let addButtonHeight: CGFloat = 50
     private let bottomPadding: CGFloat = 36
 
     var isActivelyDrawing: Bool {
@@ -648,6 +671,18 @@ final class NiraPDFScrollContainerView: UIView, UIScrollViewDelegate {
         pagesContentView.backgroundColor = .clear
         scrollView.addSubview(pagesContentView)
 
+        var buttonConfig = UIButton.Configuration.tinted()
+        buttonConfig.title = "Yeni Sayfa Ekle"
+        buttonConfig.image = UIImage(systemName: "plus.circle.fill")
+        buttonConfig.imagePadding = 8
+        buttonConfig.cornerStyle = .large
+        buttonConfig.baseForegroundColor = .systemBlue
+        buttonConfig.baseBackgroundColor = UIColor.systemBlue.withAlphaComponent(0.14)
+        addPageButton.configuration = buttonConfig
+        addPageButton.isHidden = true
+        addPageButton.addTarget(self, action: #selector(handleAddPageTapped), for: .touchUpInside)
+        pagesContentView.addSubview(addPageButton)
+
         loadingIndicator.translatesAutoresizingMaskIntoConstraints = false
         loadingIndicator.hidesWhenStopped = true
         addSubview(loadingIndicator)
@@ -663,6 +698,11 @@ final class NiraPDFScrollContainerView: UIView, UIScrollViewDelegate {
         self.pencilDoubleTapCoordinator = doubleTapCoordinator
         pencilInteraction.delegate = doubleTapCoordinator
         addInteraction(pencilInteraction)
+    }
+
+    @objc private func handleAddPageTapped() {
+        persistAllMountedDrawingsNow()
+        onRequestAddPageAtEnd?()
     }
 
     override func layoutSubviews() {
@@ -689,7 +729,7 @@ final class NiraPDFScrollContainerView: UIView, UIScrollViewDelegate {
         }
     }
 
-    // MARK: - Document Loading
+    // MARK: - Document Loading & Zoom-Preserving Reload
 
     func setScrollPolicy(pencilOnly: Bool, scrollMode: DocumentScrollMode) {
         pencilOnlyMode = pencilOnly
@@ -700,7 +740,7 @@ final class NiraPDFScrollContainerView: UIView, UIScrollViewDelegate {
         }
     }
 
-    func loadDocument(documentID: UUID, pdfURL: URL, initialPageIndex: Int) {
+    func loadDocument(documentID: UUID, pdfURL: URL, initialPageIndex: Int, revision: Int) {
         guard loadedDocumentID != documentID else { return }
 
         persistAllMountedDrawingsNow()
@@ -709,12 +749,15 @@ final class NiraPDFScrollContainerView: UIView, UIScrollViewDelegate {
         clearPlaceholders()
 
         loadedDocumentID = documentID
+        loadedRevision = revision
         pdfDocument = nil
+        pageIDs = []
         pageSizes = []
         pageFrames = []
         baseContentSize = .zero
         translationState = nil
         hasAppliedInitialFit = false
+        addPageButton.isHidden = true
         pendingInitialPageIndex = max(initialPageIndex, 0)
         activePageIndex = pendingInitialPageIndex
 
@@ -743,12 +786,15 @@ final class NiraPDFScrollContainerView: UIView, UIScrollViewDelegate {
 
             self.pdfDocument = doc
             self.pageSizes = sizes
+            self.pageIDs = self.store?.ensurePDFPageIDs(for: documentID, actualPageCount: sizes.count)
+                ?? (0..<sizes.count).map { _ in UUID() }
+
             let clampedInitial = min(max(initialPageIndex, 0), max(sizes.count - 1, 0))
             self.pendingInitialPageIndex = clampedInitial
             self.activePageIndex = clampedInitial
             self.controller?.syncPageStateAsync(pageIndex: clampedInitial, pageCount: sizes.count)
 
-            self.buildVerticalPageStack()
+            self.buildVerticalPageStack(preservingZoom: nil)
 
             if self.bounds.width > 10 && self.bounds.height > 10 {
                 self.hasAppliedInitialFit = true
@@ -763,9 +809,91 @@ final class NiraPDFScrollContainerView: UIView, UIScrollViewDelegate {
         }
     }
 
-    private func buildVerticalPageStack() {
+    /// Reloads the PDF after page insert / duplicate / rotate / delete / reorder WITHOUT resetting `zoomScale`.
+    func reloadDocumentPreservingViewport(
+        documentID: UUID,
+        pdfURL: URL,
+        revision: Int,
+        scrollToPageIndex: Int? = nil
+    ) {
+        guard loadedDocumentID == documentID else {
+            loadDocument(documentID: documentID, pdfURL: pdfURL, initialPageIndex: scrollToPageIndex ?? 0, revision: revision)
+            return
+        }
+
+        persistAllMountedDrawingsNow()
+        loadDocumentTask?.cancel()
+        loadedRevision = revision
+
+        let hadInitialFit = hasAppliedInitialFit
+        let savedZoom = max(scrollView.zoomScale, 0.01)
+        let savedOffset = scrollView.contentOffset
+
+        loadDocumentTask = Task { [weak self] in
+            let loaded: (PDFDocument, [CGSize])? = await Task.detached(priority: .userInitiated) {
+                guard let doc = PDFDocument(url: pdfURL), doc.pageCount > 0 else { return nil }
+                var sizes: [CGSize] = []
+                sizes.reserveCapacity(doc.pageCount)
+                for idx in 0..<doc.pageCount {
+                    if let page = doc.page(at: idx) {
+                        sizes.append(PDFPageGeometry.canonicalCanvasSize(for: page))
+                    } else {
+                        sizes.append(PageOrientation.portrait.pageSize)
+                    }
+                }
+                return (doc, sizes)
+            }.value
+
+            guard let self, !Task.isCancelled, self.loadedDocumentID == documentID else { return }
+            guard let (doc, sizes) = loaded else { return }
+
+            // Unmount old slots so TiledPDFPageUIView & PKCanvasView rebind cleanly to fresh PDFPages & UUIDs
+            self.unmountAllSlots()
+
+            self.pdfDocument = doc
+            self.pageSizes = sizes
+            self.pageIDs = self.store?.ensurePDFPageIDs(for: documentID, actualPageCount: sizes.count)
+                ?? (0..<sizes.count).map { _ in UUID() }
+
+            let clampedActive = min(max(scrollToPageIndex ?? self.activePageIndex, 0), max(sizes.count - 1, 0))
+            self.activePageIndex = clampedActive
+            self.translationState = nil
+
+            self.buildVerticalPageStack(preservingZoom: hadInitialFit ? savedZoom : nil)
+            self.updateZoomLimitsForViewport()
+            self.updateContentInsets()
+
+            if let targetIndex = scrollToPageIndex {
+                self.scrollToPage(targetIndex, animated: true)
+            } else if hadInitialFit {
+                let minY = -self.scrollView.contentInset.top
+                let maxY = max(minY, self.scrollView.contentSize.height + self.scrollView.contentInset.bottom - self.bounds.height)
+                let minX = -self.scrollView.contentInset.left
+                let maxX = max(minX, self.scrollView.contentSize.width + self.scrollView.contentInset.right - self.bounds.width)
+                let clampedOffset = CGPoint(
+                    x: min(max(savedOffset.x, minX), maxX),
+                    y: min(max(savedOffset.y, minY), maxY)
+                )
+                self.scrollView.setContentOffset(clampedOffset, animated: false)
+            } else if self.bounds.width > 10 && self.bounds.height > 10 {
+                self.hasAppliedInitialFit = true
+                self.lastBoundsSize = self.bounds.size
+                self.fitWidthToViewport(animated: false)
+            }
+
+            self.updateVisiblePages(force: true)
+            self.applyCrispnessToMountedSlots(scale: self.scrollView.zoomScale)
+            self.controller?.syncPageStateAsync(pageIndex: self.activePageIndex, pageCount: sizes.count)
+            self.controller?.refreshUndoState()
+        }
+    }
+
+    private func buildVerticalPageStack(preservingZoom: CGFloat?) {
         clearPlaceholders()
-        guard !pageSizes.isEmpty else { return }
+        guard !pageSizes.isEmpty else {
+            addPageButton.isHidden = true
+            return
+        }
 
         let maxWidth = ceil(max(pageSizes.map(\.width).max() ?? PageOrientation.portrait.pageSize.width, 320))
         var frames: [CGRect] = []
@@ -782,7 +910,7 @@ final class NiraPDFScrollContainerView: UIView, UIScrollViewDelegate {
             placeholder.layer.borderColor = UIColor.separator.withAlphaComponent(0.30).cgColor
             placeholder.layer.borderWidth = 0.5
             placeholder.isUserInteractionEnabled = false
-            pagesContentView.addSubview(placeholder)
+            pagesContentView.insertSubview(placeholder, at: 0)
             placeholderViews.append(placeholder)
 
             y = frame.maxY
@@ -792,16 +920,39 @@ final class NiraPDFScrollContainerView: UIView, UIScrollViewDelegate {
         }
 
         pageFrames = frames
-        baseContentSize = CGSize(width: maxWidth, height: ceil(y + bottomPadding))
 
-        pagesContentView.transform = .identity
-        pagesContentView.bounds = CGRect(origin: .zero, size: baseContentSize).integral
-        pagesContentView.center = CGPoint(
-            x: (baseContentSize.width * 0.5).rounded(),
-            y: (baseContentSize.height * 0.5).rounded()
-        )
-        scrollView.zoomScale = 1.0
-        scrollView.contentSize = baseContentSize
+        let buttonWidth = min(maxWidth * 0.55, 340).rounded()
+        addPageButton.isHidden = false
+        addPageButton.frame = CGRect(
+            x: ((maxWidth - buttonWidth) * 0.5).rounded(),
+            y: (y + addButtonTopGap).rounded(),
+            width: buttonWidth,
+            height: addButtonHeight
+        ).integral
+        pagesContentView.bringSubviewToFront(addPageButton)
+
+        baseContentSize = CGSize(width: maxWidth, height: ceil(y + addButtonTopGap + addButtonHeight + bottomPadding))
+
+        if let preservedZoom = preservingZoom, preservedZoom > 0.01 {
+            pagesContentView.bounds = CGRect(origin: .zero, size: baseContentSize).integral
+            pagesContentView.center = CGPoint(
+                x: (baseContentSize.width * preservedZoom * 0.5).rounded(),
+                y: (baseContentSize.height * preservedZoom * 0.5).rounded()
+            )
+            scrollView.contentSize = CGSize(
+                width: (baseContentSize.width * preservedZoom).rounded(),
+                height: (baseContentSize.height * preservedZoom).rounded()
+            )
+        } else {
+            pagesContentView.transform = .identity
+            pagesContentView.bounds = CGRect(origin: .zero, size: baseContentSize).integral
+            pagesContentView.center = CGPoint(
+                x: (baseContentSize.width * 0.5).rounded(),
+                y: (baseContentSize.height * 0.5).rounded()
+            )
+            scrollView.zoomScale = 1.0
+            scrollView.contentSize = baseContentSize
+        }
     }
 
     private func clearPlaceholders() {
@@ -913,8 +1064,9 @@ final class NiraPDFScrollContainerView: UIView, UIScrollViewDelegate {
         }
 
         // Mount visible ±1 PDF pages
-        for idx in mountStart...mountEnd where idx < pdfDocument.pageCount {
+        for idx in mountStart...mountEnd where idx < pdfDocument.pageCount && idx < pageIDs.count {
             guard let pdfPage = pdfDocument.page(at: idx) else { continue }
+            let resolvedPageID = pageIDs[idx]
             if let existing = mountedSlots[idx] {
                 if force {
                     existing.frame = pageFrames[idx]
@@ -929,11 +1081,11 @@ final class NiraPDFScrollContainerView: UIView, UIScrollViewDelegate {
                 slot.toolPickerManager = toolPickerManager
                 slot.setPencilOnly(pencilOnlyMode)
 
-                slot.onDrawingChanged = { [weak self] pageIdx, drawing in
+                slot.onDrawingChanged = { [weak self] changedPageID, drawing in
                     self?.store?.savePDFAnnotation(
                         drawing,
                         documentID: documentID,
-                        pageIndex: pageIdx,
+                        pageID: changedPageID,
                         canvasScale: pageScale
                     )
                 }
@@ -951,11 +1103,13 @@ final class NiraPDFScrollContainerView: UIView, UIScrollViewDelegate {
                 }
 
                 pagesContentView.addSubview(slot)
+                pagesContentView.bringSubviewToFront(addPageButton)
                 mountedSlots[idx] = slot
 
                 toolPickerManager?.registerCanvas(slot.canvasView, widthScale: pageScale)
                 slot.loadPage(
                     pageIndex: idx,
+                    pageID: resolvedPageID,
                     pdfPage: pdfPage,
                     document: pdfDocument,
                     canvasSize: pageSizes[idx]
@@ -1143,6 +1297,7 @@ final class NiraPDFScrollContainerView: UIView, UIScrollViewDelegate {
 struct PDFAnnotationCanvasView: UIViewRepresentable {
     let documentID: UUID
     let pdfURL: URL
+    let pdfRevision: Int
     let initialPageIndex: Int
     let pencilOnlyMode: Bool
     let scrollMode: DocumentScrollMode
@@ -1150,6 +1305,7 @@ struct PDFAnnotationCanvasView: UIViewRepresentable {
     let toolPickerManager: WorkspaceToolPickerManager
     let store: LibraryStore
     let controller: PDFEditorController
+    let onRequestAddPageAtEnd: () -> Void
 
     func makeUIView(context: Context) -> NiraPDFScrollContainerView {
         let container = NiraPDFScrollContainerView()
@@ -1157,6 +1313,7 @@ struct PDFAnnotationCanvasView: UIViewRepresentable {
         container.toolPickerManager = toolPickerManager
         container.controller = controller
         container.store = store
+        container.onRequestAddPageAtEnd = onRequestAddPageAtEnd
         container.setScrollPolicy(pencilOnly: pencilOnlyMode, scrollMode: scrollMode)
 
         controller.containerView = container
@@ -1172,7 +1329,8 @@ struct PDFAnnotationCanvasView: UIViewRepresentable {
         container.loadDocument(
             documentID: documentID,
             pdfURL: pdfURL,
-            initialPageIndex: initialPageIndex
+            initialPageIndex: initialPageIndex,
+            revision: pdfRevision
         )
         return container
     }
@@ -1186,6 +1344,7 @@ struct PDFAnnotationCanvasView: UIViewRepresentable {
         uiView.toolPickerManager = toolPickerManager
         uiView.controller = controller
         uiView.store = store
+        uiView.onRequestAddPageAtEnd = onRequestAddPageAtEnd
         uiView.setScrollPolicy(pencilOnly: pencilOnlyMode, scrollMode: scrollMode)
 
         toolPickerManager.registerUndoRedoHandlers(
@@ -1197,12 +1356,19 @@ struct PDFAnnotationCanvasView: UIViewRepresentable {
             controller?.insertImages(images)
         }
 
-        // Never touches zoomScale or contentOffset on SwiftUI state updates unless document changed
+        // Never touches zoomScale or contentOffset on SwiftUI state updates unless document or PDF structure changed
         if uiView.loadedDocumentID != documentID {
             uiView.loadDocument(
                 documentID: documentID,
                 pdfURL: pdfURL,
-                initialPageIndex: initialPageIndex
+                initialPageIndex: initialPageIndex,
+                revision: pdfRevision
+            )
+        } else if uiView.loadedRevision != pdfRevision {
+            uiView.reloadDocumentPreservingViewport(
+                documentID: documentID,
+                pdfURL: pdfURL,
+                revision: pdfRevision
             )
         }
     }

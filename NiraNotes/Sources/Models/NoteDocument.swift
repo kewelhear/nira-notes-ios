@@ -64,6 +64,8 @@ struct NoteDocument: Identifiable, Codable, Hashable, Sendable {
     // PDF configuration
     var pdfFileName: String?
     var pdfPageCount: Int
+    var pdfPageIDs: [UUID]
+    var pdfRevision: Int
     var lastViewedPageIndex: Int
 
     // Incremented whenever thumbnail.jpg is regenerated so Library cards reload smoothly
@@ -74,6 +76,9 @@ struct NoteDocument: Identifiable, Codable, Hashable, Sendable {
         case .notebook:
             return max(pages.count, 1)
         case .pdf:
+            if !pdfPageIDs.isEmpty {
+                return pdfPageIDs.count
+            }
             return max(pdfPageCount, 1)
         }
     }
@@ -121,6 +126,8 @@ struct NoteDocument: Identifiable, Codable, Hashable, Sendable {
         pages: [NotebookPage] = [NotebookPage()],
         pdfFileName: String? = nil,
         pdfPageCount: Int = 1,
+        pdfPageIDs: [UUID] = [],
+        pdfRevision: Int = 0,
         lastViewedPageIndex: Int = 0,
         thumbnailVersion: Int = 0
     ) {
@@ -140,6 +147,8 @@ struct NoteDocument: Identifiable, Codable, Hashable, Sendable {
         self.pages = pages
         self.pdfFileName = pdfFileName
         self.pdfPageCount = pdfPageCount
+        self.pdfPageIDs = pdfPageIDs
+        self.pdfRevision = pdfRevision
         self.lastViewedPageIndex = lastViewedPageIndex
         self.thumbnailVersion = thumbnailVersion
     }
@@ -161,6 +170,8 @@ struct NoteDocument: Identifiable, Codable, Hashable, Sendable {
         case pages
         case pdfFileName
         case pdfPageCount
+        case pdfPageIDs
+        case pdfRevision
         case lastViewedPageIndex
         case thumbnailVersion
     }
@@ -186,6 +197,8 @@ struct NoteDocument: Identifiable, Codable, Hashable, Sendable {
 
         pdfFileName = try c.decodeIfPresent(String.self, forKey: .pdfFileName)
         pdfPageCount = try c.decodeIfPresent(Int.self, forKey: .pdfPageCount) ?? 1
+        pdfPageIDs = try c.decodeIfPresent([UUID].self, forKey: .pdfPageIDs) ?? []
+        pdfRevision = try c.decodeIfPresent(Int.self, forKey: .pdfRevision) ?? 0
         lastViewedPageIndex = try c.decodeIfPresent(Int.self, forKey: .lastViewedPageIndex) ?? 0
         thumbnailVersion = try c.decodeIfPresent(Int.self, forKey: .thumbnailVersion) ?? 0
     }

@@ -179,7 +179,12 @@ final class LibraryStore {
             .appendingPathComponent("page_\(pageID.uuidString).drawing")
     }
 
-    func pdfAnnotationURL(documentID: UUID, pageIndex: Int) -> URL {
+    func pdfAnnotationURL(documentID: UUID, pageID: UUID) -> URL {
+        pdfAnnotationsDirectoryURL(for: documentID)
+            .appendingPathComponent("page_\(pageID.uuidString).drawing")
+    }
+
+    func legacyPDFAnnotationURL(documentID: UUID, pageIndex: Int) -> URL {
         pdfAnnotationsDirectoryURL(for: documentID)
             .appendingPathComponent("page_\(pageIndex).drawing")
     }
@@ -197,9 +202,18 @@ final class LibraryStore {
             .appendingPathComponent("page_\(pageID.uuidString).images.json")
     }
 
-    func pdfImagesMetadataURL(documentID: UUID, pageIndex: Int) -> URL {
+    func pdfImagesMetadataURL(documentID: UUID, pageID: UUID) -> URL {
+        pdfAnnotationsDirectoryURL(for: documentID)
+            .appendingPathComponent("page_\(pageID.uuidString).images.json")
+    }
+
+    func legacyPDFImagesMetadataURL(documentID: UUID, pageIndex: Int) -> URL {
         pdfAnnotationsDirectoryURL(for: documentID)
             .appendingPathComponent("page_\(pageIndex).images.json")
+    }
+
+    func pdfMetadataURL(for documentID: UUID) -> URL {
+        directoryURL(for: documentID).appendingPathComponent("pdf_metadata.json")
     }
 
     func pdfURL(for document: NoteDocument) -> URL? {
@@ -408,6 +422,9 @@ final class LibraryStore {
             .trimmingCharacters(in: .whitespacesAndNewlines)
         let title = rawTitle.isEmpty ? "PDF Belgesi" : rawTitle
 
+        let pageCount = max(pdfDoc.pageCount, 1)
+        let pageIDs = (0..<pageCount).map { _ in UUID() }
+
         let document = NoteDocument(
             id: docID,
             title: title,
@@ -415,10 +432,12 @@ final class LibraryStore {
             folderID: folderID,
             pages: [],
             pdfFileName: "source.pdf",
-            pdfPageCount: max(pdfDoc.pageCount, 1),
+            pdfPageCount: pageCount,
+            pdfPageIDs: pageIDs,
             lastViewedPageIndex: 0
         )
 
+        persistPDFPageMetadata(pageIDs: pageIDs, for: docID)
         documents.insert(document, at: 0)
         itemOrder.insert(LibraryGridItem.documentKey(document.id), at: 0)
         saveIndex()
@@ -465,6 +484,7 @@ final class LibraryStore {
         let rawTitle = sourceURL.deletingPathExtension().lastPathComponent
             .trimmingCharacters(in: .whitespacesAndNewlines)
         let title = rawTitle.isEmpty ? "PDF Belgesi" : rawTitle
+        let pageIDs = (0..<pageCount).map { _ in UUID() }
 
         let document = NoteDocument(
             id: docID,
@@ -474,9 +494,11 @@ final class LibraryStore {
             pages: [],
             pdfFileName: "source.pdf",
             pdfPageCount: pageCount,
+            pdfPageIDs: pageIDs,
             lastViewedPageIndex: 0
         )
 
+        persistPDFPageMetadata(pageIDs: pageIDs, for: docID)
         documents.insert(document, at: 0)
         itemOrder.insert(LibraryGridItem.documentKey(document.id), at: 0)
         saveIndex()
@@ -828,8 +850,8 @@ final class LibraryStore {
         }
     }
 
-    func loadPDFAnnotation(documentID: UUID, pageIndex: Int) -> PKDrawing {
-        let url = pdfAnnotationURL(documentID: documentID, pageIndex: pageIndex)
+    func loadPDFAnnotation(documentID: UUID, pageID: UUID) -> PKDrawing {
+        let url = pdfAnnotationURL(documentID: documentID, pageID: pageID)
         guard fileManager.fileExists(atPath: url.path),
               let data = try? Data(contentsOf: url),
               let drawing = try? PKDrawing(data: data) else {
@@ -838,17 +860,17 @@ final class LibraryStore {
         return drawing
     }
 
-    /// Persists a PDF page's `PKDrawing` silently in canonical 1x coordinates on a background queue
-    /// so zoom level and scroll offset remain completely untouched while writing.
+    /// Persists a PDF page's `PKDrawing` silently in canonical 1x coordinates keyed by its stable page UUID
+    /// so zoom level, scroll offset, and page reordering never disturb or misalign annotations.
     func savePDFAnnotation(
         _ drawing: PKDrawing,
         documentID: UUID,
-        pageIndex: Int,
+        pageID: UUID,
         canvasScale: CGFloat = 1.0,
         synchronous: Bool = false
     ) {
         let dir = pdfAnnotationsDirectoryURL(for: documentID)
-        let url = pdfAnnotationURL(documentID: documentID, pageIndex: pageIndex)
+        let url = pdfAnnotationURL(documentID: documentID, pageID: pageID)
         let isEmpty = drawing.strokes.isEmpty
 
         let writeBlock = {
@@ -877,8 +899,464 @@ final class LibraryStore {
             Self.drawingWriteQueue.async(execute: writeBlock)
         }
 
-        if pageIndex == 0 {
+        if document(for: documentID)?.pdfPageIDs.first == pageID {
             scheduleThumbnailRefresh(for: documentID, delay: 1.4, bumpVersion: false)
+        }
+    }
+
+    // MARK: - PDF Page UUID Mapping, Legacy Migration & Structural Mutations
+
+    private struct PDFPageMetadataRecord: Codable {
+        var pageIDs: [UUID]
+    }
+
+    private func persistPDFPageMetadata(pageIDs: [UUID], for documentID: UUID) {
+        let url = pdfMetadataURL(for: documentID)
+        let dir = url.deletingLastPathComponent()
+        let record = PDFPageMetadataRecord(pageIDs: pageIDs)
+        guard let data = try? encoder.encode(record) else { return }
+        try? fileManager.createDirectory(at: dir, withIntermediateDirectories: true)
+        try? data.write(to: url, options: [.atomic])
+    }
+
+    private func readPDFPageMetadata(for documentID: UUID) -> [UUID]? {
+        let url = pdfMetadataURL(for: documentID)
+        guard fileManager.fileExists(atPath: url.path),
+              let data = try? Data(contentsOf: url),
+              let record = try? decoder.decode(PDFPageMetadataRecord.self, from: data),
+              !record.pageIDs.isEmpty else {
+            return nil
+        }
+        return record.pageIDs
+    }
+
+    /// Ensures a PDF document has a 1:1 `pdfPageIDs: [UUID]` array matching `actualPageCount`,
+    /// safely migrating any legacy index-based `page_0.drawing` / `page_0.images.json` files to UUID filenames.
+    @discardableResult
+    func ensurePDFPageIDs(for documentID: UUID, actualPageCount: Int? = nil) -> [UUID] {
+        guard let docIndex = documents.firstIndex(where: { $0.id == documentID }),
+              documents[docIndex].kind == .pdf else {
+            return []
+        }
+
+        flushPendingDrawingWrites()
+
+        let resolvedCount: Int
+        if let actualPageCount, actualPageCount > 0 {
+            resolvedCount = actualPageCount
+        } else if let pdfURL = pdfURL(for: documents[docIndex]),
+                  let pdfDoc = PDFDocument(url: pdfURL),
+                  pdfDoc.pageCount > 0 {
+            resolvedCount = pdfDoc.pageCount
+        } else {
+            resolvedCount = max(documents[docIndex].pdfPageCount, 1)
+        }
+
+        var ids = documents[docIndex].pdfPageIDs
+        var didChange = false
+
+        if ids.isEmpty, let diskIDs = readPDFPageMetadata(for: documentID), !diskIDs.isEmpty {
+            ids = diskIDs
+            didChange = true
+        }
+
+        let wasUnmigrated = ids.isEmpty
+
+        if ids.count < resolvedCount {
+            let startIdx = ids.count
+            for idx in startIdx..<resolvedCount {
+                let newID = UUID()
+                ids.append(newID)
+                migrateLegacyPDFPageFilesIfNeeded(documentID: documentID, legacyIndex: idx, toPageID: newID)
+            }
+            didChange = true
+        } else if ids.count > resolvedCount {
+            ids = Array(ids.prefix(resolvedCount))
+            didChange = true
+        }
+
+        // Also sweep any leftover legacy index files if this was a first-time migration
+        if wasUnmigrated {
+            for (idx, pageID) in ids.enumerated() {
+                migrateLegacyPDFPageFilesIfNeeded(documentID: documentID, legacyIndex: idx, toPageID: pageID)
+            }
+        }
+
+        if documents[docIndex].pdfPageCount != resolvedCount {
+            documents[docIndex].pdfPageCount = resolvedCount
+            didChange = true
+        }
+
+        if didChange {
+            documents[docIndex].pdfPageIDs = ids
+            persistPDFPageMetadata(pageIDs: ids, for: documentID)
+            saveIndex()
+        }
+
+        return ids
+    }
+
+    private func migrateLegacyPDFPageFilesIfNeeded(
+        documentID: UUID,
+        legacyIndex: Int,
+        toPageID pageID: UUID
+    ) {
+        let oldDrawing = legacyPDFAnnotationURL(documentID: documentID, pageIndex: legacyIndex)
+        let newDrawing = pdfAnnotationURL(documentID: documentID, pageID: pageID)
+        if fileManager.fileExists(atPath: oldDrawing.path),
+           !fileManager.fileExists(atPath: newDrawing.path) {
+            try? fileManager.moveItem(at: oldDrawing, to: newDrawing)
+        }
+
+        let oldImages = legacyPDFImagesMetadataURL(documentID: documentID, pageIndex: legacyIndex)
+        let newImages = pdfImagesMetadataURL(documentID: documentID, pageID: pageID)
+        if fileManager.fileExists(atPath: oldImages.path),
+           !fileManager.fileExists(atPath: newImages.path) {
+            try? fileManager.moveItem(at: oldImages, to: newImages)
+        }
+    }
+
+    /// Inserts a vector blank/templated page matching the reference PDF page's real bounds (`mediaBox`),
+    /// writes the PDF atomically off the Main Thread, and inserts a new stable UUID at the exact same index.
+    @discardableResult
+    func insertTemplatePageInPDF(
+        documentID: UUID,
+        at insertionIndex: Int,
+        referencePageIndex: Int,
+        style: PaperTemplateStyle
+    ) async throws -> (pageIndex: Int, pageID: UUID) {
+        await awaitPendingDrawingWrites()
+        guard let docIndex = documents.firstIndex(where: { $0.id == documentID }),
+              documents[docIndex].kind == .pdf,
+              let pdfURL = pdfURL(for: documents[docIndex]),
+              fileManager.fileExists(atPath: pdfURL.path) else {
+            throw PDFPageMutationError.missingPDFFile
+        }
+
+        var pageIDs = ensurePDFPageIDs(for: documentID)
+        let clampedInsert = min(max(insertionIndex, 0), pageIDs.count)
+        let clampedRef = min(max(referencePageIndex, 0), max(pageIDs.count - 1, 0))
+
+        let newTotalCount: Int = try await Task.detached(priority: .userInitiated) {
+            guard let pdfDoc = PDFDocument(url: pdfURL), pdfDoc.pageCount > 0 else {
+                throw PDFPageMutationError.unreadablePDF
+            }
+            let safeRef = min(clampedRef, pdfDoc.pageCount - 1)
+            let targetSize = PDFPageMutationService.referenceVisualSize(for: pdfDoc.page(at: safeRef))
+            guard let newPage = PDFPageMutationService.makeTemplatePDFPage(
+                targetVisualSize: targetSize,
+                style: style
+            ) else {
+                throw PDFPageMutationError.templateGenerationFailed
+            }
+
+            let safeInsert = min(max(clampedInsert, 0), pdfDoc.pageCount)
+            pdfDoc.insert(newPage, at: safeInsert)
+            try PDFPageMutationService.writePDFDocumentAtomically(pdfDoc, to: pdfURL)
+            return pdfDoc.pageCount
+        }.value
+
+        guard let freshIdx = documents.firstIndex(where: { $0.id == documentID }) else {
+            throw PDFPageMutationError.missingPDFFile
+        }
+
+        let newID = UUID()
+        let finalInsert = min(max(clampedInsert, 0), pageIDs.count)
+        pageIDs.insert(newID, at: finalInsert)
+        if pageIDs.count < newTotalCount {
+            while pageIDs.count < newTotalCount {
+                pageIDs.append(UUID())
+            }
+        }
+
+        documents[freshIdx].pdfPageIDs = pageIDs
+        documents[freshIdx].pdfPageCount = newTotalCount
+        documents[freshIdx].pdfRevision &+= 1
+        documents[freshIdx].updatedAt = Date()
+        persistPDFPageMetadata(pageIDs: pageIDs, for: documentID)
+        saveIndex()
+
+        if finalInsert == 0 {
+            refreshThumbnailNow(for: documentID, bumpVersion: true)
+        }
+        return (finalInsert, newID)
+    }
+
+    /// Duplicates a PDF page along with its PencilKit drawing and placed image attachments.
+    @discardableResult
+    func duplicatePDFPage(
+        documentID: UUID,
+        at sourceIndex: Int
+    ) async throws -> (pageIndex: Int, pageID: UUID) {
+        await awaitPendingDrawingWrites()
+        guard let docIndex = documents.firstIndex(where: { $0.id == documentID }),
+              documents[docIndex].kind == .pdf,
+              let pdfURL = pdfURL(for: documents[docIndex]),
+              fileManager.fileExists(atPath: pdfURL.path) else {
+            throw PDFPageMutationError.missingPDFFile
+        }
+
+        var pageIDs = ensurePDFPageIDs(for: documentID)
+        guard sourceIndex >= 0, sourceIndex < pageIDs.count else {
+            throw PDFPageMutationError.invalidPageIndex
+        }
+
+        let sourcePageID = pageIDs[sourceIndex]
+        let newPageID = UUID()
+        let srcDrawingURL = pdfAnnotationURL(documentID: documentID, pageID: sourcePageID)
+        let dstDrawingURL = pdfAnnotationURL(documentID: documentID, pageID: newPageID)
+        let srcImagesMetaURL = pdfImagesMetadataURL(documentID: documentID, pageID: sourcePageID)
+        let dstImagesMetaURL = pdfImagesMetadataURL(documentID: documentID, pageID: newPageID)
+        let imagesDir = imagesDirectoryURL(for: documentID)
+
+        let newTotalCount: Int = try await Task.detached(priority: .userInitiated) {
+            guard let pdfDoc = PDFDocument(url: pdfURL),
+                  sourceIndex < pdfDoc.pageCount,
+                  let sourcePage = pdfDoc.page(at: sourceIndex) else {
+                throw PDFPageMutationError.unreadablePDF
+            }
+            guard let clonedPage = PDFPageMutationService.clonePDFPage(sourcePage) else {
+                throw PDFPageMutationError.pageCloneFailed
+            }
+
+            pdfDoc.insert(clonedPage, at: sourceIndex + 1)
+            try PDFPageMutationService.writePDFDocumentAtomically(pdfDoc, to: pdfURL)
+
+            let fm = FileManager.default
+            // Copy PencilKit drawing if present
+            if fm.fileExists(atPath: srcDrawingURL.path) {
+                try? fm.copyItem(at: srcDrawingURL, to: dstDrawingURL)
+            }
+
+            // Copy placed image assets & metadata independently so deleting one page never breaks the copy
+            let existingImages = LibraryStore.readPageImages(at: srcImagesMetaURL)
+            if !existingImages.isEmpty {
+                var copiedAttachments: [PageImageAttachment] = []
+                for item in existingImages {
+                    let srcImg = imagesDir.appendingPathComponent(item.fileName)
+                    let newFileName = "img_\(UUID().uuidString).jpg"
+                    let dstImg = imagesDir.appendingPathComponent(newFileName)
+                    if fm.fileExists(atPath: srcImg.path),
+                       (try? fm.copyItem(at: srcImg, to: dstImg)) != nil {
+                        copiedAttachments.append(
+                            PageImageAttachment(
+                                id: UUID(),
+                                fileName: newFileName,
+                                centerX: item.centerX,
+                                centerY: item.centerY,
+                                width: item.width,
+                                height: item.height,
+                                rotationRadians: item.rotationRadians,
+                                zIndex: item.zIndex
+                            )
+                        )
+                    }
+                }
+                if !copiedAttachments.isEmpty,
+                   let encoded = try? JSONEncoder().encode(copiedAttachments) {
+                    try? encoded.write(to: dstImagesMetaURL, options: [.atomic])
+                }
+            }
+
+            return pdfDoc.pageCount
+        }.value
+
+        guard let freshIdx = documents.firstIndex(where: { $0.id == documentID }) else {
+            throw PDFPageMutationError.missingPDFFile
+        }
+
+        let insertAt = min(sourceIndex + 1, pageIDs.count)
+        pageIDs.insert(newPageID, at: insertAt)
+
+        documents[freshIdx].pdfPageIDs = pageIDs
+        documents[freshIdx].pdfPageCount = newTotalCount
+        documents[freshIdx].pdfRevision &+= 1
+        documents[freshIdx].updatedAt = Date()
+        persistPDFPageMetadata(pageIDs: pageIDs, for: documentID)
+        saveIndex()
+
+        return (insertAt, newPageID)
+    }
+
+    /// Rotates a PDF page 90° clockwise along with its aligned PencilKit drawing & placed images.
+    func rotatePDFPage(
+        documentID: UUID,
+        at pageIndex: Int
+    ) async throws {
+        await awaitPendingDrawingWrites()
+        guard let docIndex = documents.firstIndex(where: { $0.id == documentID }),
+              documents[docIndex].kind == .pdf,
+              let pdfURL = pdfURL(for: documents[docIndex]),
+              fileManager.fileExists(atPath: pdfURL.path) else {
+            throw PDFPageMutationError.missingPDFFile
+        }
+
+        let pageIDs = ensurePDFPageIDs(for: documentID)
+        guard pageIndex >= 0, pageIndex < pageIDs.count else {
+            throw PDFPageMutationError.invalidPageIndex
+        }
+
+        let pageID = pageIDs[pageIndex]
+        let drawingURL = pdfAnnotationURL(documentID: documentID, pageID: pageID)
+        let imagesMetaURL = pdfImagesMetadataURL(documentID: documentID, pageID: pageID)
+
+        try await Task.detached(priority: .userInitiated) {
+            guard let pdfDoc = PDFDocument(url: pdfURL),
+                  pageIndex < pdfDoc.pageCount,
+                  let page = pdfDoc.page(at: pageIndex) else {
+                throw PDFPageMutationError.unreadablePDF
+            }
+
+            let oldCanonical = PDFPageGeometry.canonicalCanvasSize(for: page)
+            page.rotation = (page.rotation + 90) % 360
+            let newCanonical = PDFPageGeometry.canonicalCanvasSize(for: page)
+
+            try PDFPageMutationService.writePDFDocumentAtomically(pdfDoc, to: pdfURL)
+
+            PDFPageMutationService.rotateAnnotations90CW(
+                drawingURL: drawingURL,
+                imagesMetadataURL: imagesMetaURL,
+                oldCanonicalSize: oldCanonical,
+                newCanonicalSize: newCanonical
+            )
+        }.value
+
+        guard let freshIdx = documents.firstIndex(where: { $0.id == documentID }) else { return }
+        documents[freshIdx].pdfRevision &+= 1
+        documents[freshIdx].updatedAt = Date()
+        saveIndex()
+
+        if pageIndex == 0 {
+            refreshThumbnailNow(for: documentID, bumpVersion: true)
+        }
+    }
+
+    /// Deletes a PDF page and cleans up its UUID-keyed drawing & placed image assets.
+    /// Prevents deleting the last remaining page.
+    func deletePDFPage(
+        documentID: UUID,
+        at pageIndex: Int
+    ) async throws {
+        await awaitPendingDrawingWrites()
+        guard let docIndex = documents.firstIndex(where: { $0.id == documentID }),
+              documents[docIndex].kind == .pdf,
+              let pdfURL = pdfURL(for: documents[docIndex]),
+              fileManager.fileExists(atPath: pdfURL.path) else {
+            throw PDFPageMutationError.missingPDFFile
+        }
+
+        var pageIDs = ensurePDFPageIDs(for: documentID)
+        guard pageIDs.count > 1 else {
+            throw PDFPageMutationError.cannotDeleteLastPage
+        }
+        guard pageIndex >= 0, pageIndex < pageIDs.count else {
+            throw PDFPageMutationError.invalidPageIndex
+        }
+
+        let removedPageID = pageIDs[pageIndex]
+        let drawingURL = pdfAnnotationURL(documentID: documentID, pageID: removedPageID)
+        let imagesMetaURL = pdfImagesMetadataURL(documentID: documentID, pageID: removedPageID)
+        let imagesDir = imagesDirectoryURL(for: documentID)
+
+        let newTotalCount: Int = try await Task.detached(priority: .userInitiated) {
+            guard let pdfDoc = PDFDocument(url: pdfURL) else {
+                throw PDFPageMutationError.unreadablePDF
+            }
+            guard pdfDoc.pageCount > 1 else {
+                throw PDFPageMutationError.cannotDeleteLastPage
+            }
+            guard pageIndex < pdfDoc.pageCount else {
+                throw PDFPageMutationError.invalidPageIndex
+            }
+
+            pdfDoc.removePage(at: pageIndex)
+            try PDFPageMutationService.writePDFDocumentAtomically(pdfDoc, to: pdfURL)
+
+            let fm = FileManager.default
+            if fm.fileExists(atPath: drawingURL.path) {
+                try? fm.removeItem(at: drawingURL)
+            }
+            let pageImages = LibraryStore.readPageImages(at: imagesMetaURL)
+            for item in pageImages {
+                let assetURL = imagesDir.appendingPathComponent(item.fileName)
+                if fm.fileExists(atPath: assetURL.path) {
+                    try? fm.removeItem(at: assetURL)
+                }
+            }
+            if fm.fileExists(atPath: imagesMetaURL.path) {
+                try? fm.removeItem(at: imagesMetaURL)
+            }
+
+            return pdfDoc.pageCount
+        }.value
+
+        guard let freshIdx = documents.firstIndex(where: { $0.id == documentID }) else { return }
+        pageIDs.remove(at: pageIndex)
+
+        documents[freshIdx].pdfPageIDs = pageIDs
+        documents[freshIdx].pdfPageCount = newTotalCount
+        documents[freshIdx].lastViewedPageIndex = min(
+            documents[freshIdx].lastViewedPageIndex,
+            max(newTotalCount - 1, 0)
+        )
+        documents[freshIdx].pdfRevision &+= 1
+        documents[freshIdx].updatedAt = Date()
+        persistPDFPageMetadata(pageIDs: pageIDs, for: documentID)
+        saveIndex()
+
+        if pageIndex == 0 {
+            refreshThumbnailNow(for: documentID, bumpVersion: true)
+        }
+    }
+
+    /// Reorders a PDF page from `sourceIndex` to `destinationIndex` in both `PDFDocument` and `pdfPageIDs`,
+    /// keeping every page's PencilKit drawings & placed images locked to their exact page UUID.
+    func movePDFPage(
+        documentID: UUID,
+        from sourceIndex: Int,
+        to destinationIndex: Int
+    ) async throws {
+        guard sourceIndex != destinationIndex else { return }
+        await awaitPendingDrawingWrites()
+
+        guard let docIndex = documents.firstIndex(where: { $0.id == documentID }),
+              documents[docIndex].kind == .pdf,
+              let pdfURL = pdfURL(for: documents[docIndex]),
+              fileManager.fileExists(atPath: pdfURL.path) else {
+            throw PDFPageMutationError.missingPDFFile
+        }
+
+        var pageIDs = ensurePDFPageIDs(for: documentID)
+        guard sourceIndex >= 0, sourceIndex < pageIDs.count,
+              destinationIndex >= 0, destinationIndex < pageIDs.count else {
+            throw PDFPageMutationError.invalidPageIndex
+        }
+
+        try await Task.detached(priority: .userInitiated) {
+            guard let pdfDoc = PDFDocument(url: pdfURL),
+                  sourceIndex < pdfDoc.pageCount,
+                  destinationIndex < pdfDoc.pageCount,
+                  let page = pdfDoc.page(at: sourceIndex) else {
+                throw PDFPageMutationError.unreadablePDF
+            }
+
+            pdfDoc.removePage(at: sourceIndex)
+            pdfDoc.insert(page, at: destinationIndex)
+            try PDFPageMutationService.writePDFDocumentAtomically(pdfDoc, to: pdfURL)
+        }.value
+
+        guard let freshIdx = documents.firstIndex(where: { $0.id == documentID }) else { return }
+        let movedID = pageIDs.remove(at: sourceIndex)
+        pageIDs.insert(movedID, at: destinationIndex)
+
+        documents[freshIdx].pdfPageIDs = pageIDs
+        documents[freshIdx].pdfRevision &+= 1
+        documents[freshIdx].updatedAt = Date()
+        persistPDFPageMetadata(pageIDs: pageIDs, for: documentID)
+        saveIndex()
+
+        if sourceIndex == 0 || destinationIndex == 0 {
+            refreshThumbnailNow(for: documentID, bumpVersion: true)
         }
     }
 
@@ -971,7 +1449,11 @@ final class LibraryStore {
                     affectsFirstPage = false
                 }
             case .pdf:
-                affectsFirstPage = metadataURL == pdfImagesMetadataURL(documentID: documentID, pageIndex: 0)
+                if let firstID = doc.pdfPageIDs.first {
+                    affectsFirstPage = metadataURL == pdfImagesMetadataURL(documentID: documentID, pageID: firstID)
+                } else {
+                    affectsFirstPage = metadataURL == legacyPDFImagesMetadataURL(documentID: documentID, pageIndex: 0)
+                }
             }
             if affectsFirstPage {
                 scheduleThumbnailRefresh(for: documentID, delay: 1.0, bumpVersion: false)
