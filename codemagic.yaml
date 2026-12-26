@@ -1,0 +1,63 @@
+workflows:
+  build-unsigned-ipa:
+    name: Build Unsigned IPA
+    max_build_duration: 60
+    instance_type: mac_mini_m2
+
+    environment:
+      xcode: latest
+      vars:
+        HOMEBREW_NO_AUTO_UPDATE: "1"
+
+    triggering:
+      events:
+        - push
+      branch_patterns:
+        - pattern: main
+          include: true
+          source: true
+
+    scripts:
+      - name: Show Xcode version
+        script: |
+          xcodebuild -version
+
+      - name: Install XcodeGen
+        script: |
+          if ! command -v xcodegen >/dev/null 2>&1; then
+            brew install xcodegen
+          fi
+          xcodegen --version
+
+      - name: Generate Xcode project
+        script: |
+          xcodegen generate
+
+      - name: Build unsigned Release app
+        script: |
+          xcodebuild \
+            -project NiraNotes.xcodeproj \
+            -scheme NiraNotes \
+            -configuration Release \
+            -destination 'generic/platform=iOS' \
+            -derivedDataPath build \
+            CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGN_IDENTITY="" \
+            build
+
+      - name: Package unsigned IPA
+        script: |
+          APP_PATH="build/Build/Products/Release-iphoneos/NiraNotes.app"
+          if [ ! -d "$APP_PATH" ]; then
+            echo "Error: $APP_PATH not found"
+            exit 1
+          fi
+          rm -rf Payload NiraNotes.ipa
+          mkdir -p Payload
+          cp -R "$APP_PATH" Payload/NiraNotes.app
+          zip -r NiraNotes.ipa Payload
+          ls -lh NiraNotes.ipa
+
+    artifacts:
+      - NiraNotes.ipa
