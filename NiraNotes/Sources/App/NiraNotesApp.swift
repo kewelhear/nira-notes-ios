@@ -3,6 +3,7 @@ import SwiftUI
 @main
 struct NiraNotesApp: App {
     @State private var store = LibraryStore()
+    @State private var agendaStore = AgendaStore()
     @State private var aiSettings = AISettingsStore()
     @State private var appSettings = AppSettingsStore()
     @State private var pendingOpenURL: URL?
@@ -11,6 +12,7 @@ struct NiraNotesApp: App {
         WindowGroup {
             LibraryRootView(
                 store: store,
+                agendaStore: agendaStore,
                 aiSettings: aiSettings,
                 appSettings: appSettings,
                 pendingOpenURL: $pendingOpenURL

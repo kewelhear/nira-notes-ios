@@ -4,6 +4,7 @@ import UniformTypeIdentifiers
 enum SidebarDestination: Hashable {
     case allDocuments
     case favorites
+    case agenda
     case folder(UUID)
 }
 
@@ -23,6 +24,7 @@ private enum LibraryModalSheet: Identifiable {
 
 struct LibraryRootView: View {
     @Bindable var store: LibraryStore
+    @Bindable var agendaStore: AgendaStore
     @Bindable var aiSettings: AISettingsStore
     @Bindable var appSettings: AppSettingsStore
     @Binding var pendingOpenURL: URL?
@@ -54,6 +56,8 @@ struct LibraryRootView: View {
             return "Tüm Belgeler"
         case .favorites:
             return "Favoriler"
+        case .agenda:
+            return "Ajanda"
         case .folder(let id):
             return store.folder(for: id)?.name ?? "Klasör"
         }
@@ -98,6 +102,9 @@ struct LibraryRootView: View {
             }
             rawItems = favDocs.map { .document($0) }
 
+        case .agenda:
+            return []
+
         case .folder(let folderID):
             let folderDocs = store.documents.filter { doc in
                 guard doc.folderID == folderID else { return false }
@@ -141,6 +148,15 @@ struct LibraryRootView: View {
                                 systemImage: "star.fill",
                                 color: .yellow,
                                 count: store.favoritesCount
+                            )
+                        }
+
+                        NavigationLink(value: SidebarDestination.agenda) {
+                            sidebarRow(
+                                title: "Ajanda",
+                                systemImage: "calendar",
+                                color: .indigo,
+                                count: agendaStore.todayPendingTaskCount
                             )
                         }
                     }
@@ -232,40 +248,47 @@ struct LibraryRootView: View {
                     }
                 }
             } detail: {
-                DocumentGridView(
-                    title: currentTitle,
-                    isInsideFolder: currentFolderID != nil,
-                    items: unifiedGridItems,
-                    store: store,
-                    searchText: $searchText,
-                    sortOrder: $sortOrder,
-                    onNavigateBackToRoot: currentFolderID != nil ? {
-                        selectedDestination = .allDocuments
-                    } : nil,
-                    onOpenFolder: { folder in
-                        selectedDestination = .folder(folder.id)
-                    },
-                    onRenameFolder: { folder in
-                        renameFolderText = folder.name
-                        folderToRename = folder
-                    },
-                    onDeleteFolder: { folder in
-                        folderToDelete = folder
-                    },
-                    onOpenDocument: { doc in
-                        openDocumentSafely(doc)
-                    },
-                    onNewNotebook: {
-                        presentSheet(.newNotebook)
-                    },
-                    onNewFolder: {
-                        presentSheet(.newFolder)
-                    },
-                    onImportPDF: {
-                        guard activeSheet == nil, activeDocument == nil else { return }
-                        showPDFImporter = true
-                    }
-                )
+                if selectedDestination == .agenda {
+                    AgendaRootView(
+                        agendaStore: agendaStore,
+                        appSettings: appSettings
+                    )
+                } else {
+                    DocumentGridView(
+                        title: currentTitle,
+                        isInsideFolder: currentFolderID != nil,
+                        items: unifiedGridItems,
+                        store: store,
+                        searchText: $searchText,
+                        sortOrder: $sortOrder,
+                        onNavigateBackToRoot: currentFolderID != nil ? {
+                            selectedDestination = .allDocuments
+                        } : nil,
+                        onOpenFolder: { folder in
+                            selectedDestination = .folder(folder.id)
+                        },
+                        onRenameFolder: { folder in
+                            renameFolderText = folder.name
+                            folderToRename = folder
+                        },
+                        onDeleteFolder: { folder in
+                            folderToDelete = folder
+                        },
+                        onOpenDocument: { doc in
+                            openDocumentSafely(doc)
+                        },
+                        onNewNotebook: {
+                            presentSheet(.newNotebook)
+                        },
+                        onNewFolder: {
+                            presentSheet(.newFolder)
+                        },
+                        onImportPDF: {
+                            guard activeSheet == nil, activeDocument == nil else { return }
+                            showPDFImporter = true
+                        }
+                    )
+                }
             }
 
             if isImportingPDF {
